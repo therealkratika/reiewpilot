@@ -272,6 +272,7 @@ class ReviewDatabase:
         statement = (
             select(
                 FixApproval.id,
+                FixApproval.fix_proposal_id,
                 FixApproval.user_id,
                 FixApproval.repository_id,
                 FixApproval.pull_number,
@@ -623,31 +624,12 @@ class ReviewDatabase:
 
     def update_fix_publication(
         self,
-        owner: str,
-        repo: str,
-        pull_number: int,
-        head_sha: str,
-        file_path: str,
+        fix_proposal_id: int,
         publication: dict[str, Any],
     ) -> None:
         self.initialize()
-        statement = (
-            select(FixProposal)
-            .join(ReviewHistory, ReviewHistory.id == FixProposal.review_id)
-            .join(PullRequest, PullRequest.id == ReviewHistory.pull_request_id)
-            .join(Repository, Repository.id == PullRequest.repository_id)
-            .where(
-                Repository.owner == owner,
-                Repository.name == repo,
-                PullRequest.number == pull_number,
-                ReviewHistory.head_sha == head_sha,
-                FixProposal.file_path == file_path,
-            )
-            .order_by(FixProposal.id.desc())
-            .limit(1)
-        )
         with Session(self.engine) as session, session.begin():
-            proposal = session.scalar(statement)
+            proposal = session.get(FixProposal, fix_proposal_id)
             if proposal is not None:
                 proposal.publication_status = publication.get("status", "unknown")
                 proposal.commit_sha = publication.get("commit_sha")

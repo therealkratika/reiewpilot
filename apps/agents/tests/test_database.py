@@ -79,6 +79,7 @@ def test_migrations_and_persistent_review_records(tmp_path):
     database.register_webhook_job(job_id, event)
     database.update_job(job_id, "started", increment_attempts=True)
     review_id = database.save_review_result(event, _result(), job_id=job_id)
+    proposal_id = database.get_fix_proposal_id(review_id)
     database.update_review_publication(
         "acme",
         "widgets",
@@ -87,11 +88,7 @@ def test_migrations_and_persistent_review_records(tmp_path):
         {"status": "published", "review_id": "42", "html_url": "https://example.invalid/review"},
     )
     database.update_fix_publication(
-        "acme",
-        "widgets",
-        7,
-        event["head_sha"],
-        "src/index.js",
+        proposal_id,
         {"status": "published", "commit_sha": "c" * 40, "commit_url": "https://example.invalid/commit"},
     )
     database.update_job(job_id, "completed")
@@ -158,6 +155,69 @@ def test_review_history_and_fix_approvals_are_scoped_to_user(tmp_path):
     with Session(database.engine) as session:
         assert session.scalar(select(func.count()).select_from(User)) == 2
         assert session.scalar(select(func.count()).select_from(FixApproval)) == 1
+
+
+def test_fix_publication_updates_proposal_referenced_by_approval_when_matches_exist(tmp_path):
+    database = ReviewDatabase(tmp_path / "exact-proposal.sqlite3")
+    now = datetime.now(timezone.utc)
+    user_id = database.upsert_github_user(
+        {"id": 404, "login": "publisher", "name": "Publisher", "avatar_url": ""},
+        now,
+    )
+    first_review_id = database.save_review_result(_event(), _result(), user_id=user_id)
+    second_review_id = database.save_review_result(_event(), _result(), user_id=user_id)
+    first_proposal_id = database.get_fix_proposal_id(first_review_id)
+    second_proposal_id = database.get_fix_proposal_id(second_review_id)
+
+    approval_id = database.create_fix_approval(
+        fix_proposal_id=first_proposal_id,
+        user_id=user_id,
+        repository_id=database.get_fix_proposal(first_proposal_id)["repository_id"],
+        pull_number=7,
+        head_sha=_event()["head_sha"],
+        approved_at=now,
+        expires_at=now + timedelta(minutes=15),
+    )
+    approval = database.get_fix_approval(approval_id, user_id)
+    assert approval["fix_proposal_id"] == first_proposal_id
+
+    database.update_fix_publication(
+        approval["fix_proposal_id"],
+        {
+            "status": "published",
+            "commit_sha": "b" * 40,
+            "commit_url": "https://example.invalid/commit/intended",
+        },
+    )
+
+    with Session(database.engine) as session:
+        intended = session.get(FixProposal, first_proposal_id)
+        matching_other = session.get(FixProposal, second_proposal_id)
+    assert intended.publication_status == "published"
+    assert intended.commit_sha == "b" * 40
+    assert matching_other.publication_status == "not_attempted"
+    assert matching_other.commit_sha is None
+
+
+def test_fix_publication_missing_proposal_does_not_update_matching_proposal(tmp_path):
+    database = ReviewDatabase(tmp_path / "missing-proposal.sqlite3")
+    review_id = database.save_review_result(_event(), _result())
+    proposal_id = database.get_fix_proposal_id(review_id)
+
+    database.update_fix_publication(
+        proposal_id + 100_000,
+        {
+            "status": "published",
+            "commit_sha": "c" * 40,
+            "commit_url": "https://example.invalid/commit/missing",
+        },
+    )
+
+    with Session(database.engine) as session:
+        proposal = session.get(FixProposal, proposal_id)
+    assert proposal.publication_status == "not_attempted"
+    assert proposal.commit_sha is None
+    assert proposal.commit_url is None
 
 
 def test_logout_revokes_session_and_persists_audit_record(tmp_path):

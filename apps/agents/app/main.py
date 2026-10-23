@@ -727,11 +727,7 @@ def publish_github_fix(
             before_publish=verify_and_consume_approval if not payload.dry_run else None,
         )
         database.update_fix_publication(
-            approval["owner"],
-            approval["repo"],
-            approval["pull_number"],
-            approval["head_sha"],
-            approval["file_path"].removeprefix("a/").removeprefix("b/"),
+            approval["fix_proposal_id"],
             result,
         )
         logger.info(

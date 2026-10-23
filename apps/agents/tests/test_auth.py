@@ -356,6 +356,7 @@ def test_valid_server_approval_is_rechecked_and_consumed_before_commit(monkeypat
     user = AuthenticatedUser(7, 707, "user", "User", "", "token", "session", "csrf")
     now = datetime.now(timezone.utc)
     record = {
+        "fix_proposal_id": 22,
         "consumed_at": None,
         "expires_at": (now + timedelta(minutes=5)).isoformat(),
         "head_sha": "a" * 40,
@@ -381,8 +382,9 @@ def test_valid_server_approval_is_rechecked_and_consumed_before_commit(monkeypat
         def record_audit_event(self, **values):
             self.audit_events.append(values)
 
-        def update_fix_publication(self, *_args):
-            return None
+        def update_fix_publication(self, fix_proposal_id, publication):
+            assert fix_proposal_id == record["fix_proposal_id"]
+            assert publication["status"] == "published"
 
     class FakeGitHub:
         commits = []
