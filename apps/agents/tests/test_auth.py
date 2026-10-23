@@ -109,6 +109,25 @@ def test_valid_session_decrypts_token_and_requires_csrf_for_writes(tmp_path, mon
         database,
     )
     assert valid_write.username == "test-user"
+    assert auth.get_csrf_token(
+        _request(headers={"origin": "http://localhost:5173"}),
+        valid_write,
+    ) == csrf
+
+
+def test_csrf_bootstrap_rejects_untrusted_or_missing_origin(monkeypatch):
+    user = AuthenticatedUser(
+        1, 101, "test-user", "Test User", "", "token", "session", "hash", "csrf-token"
+    )
+    monkeypatch.setenv("WEB_ORIGIN", "https://dashboard.example")
+    assert auth.get_csrf_token(
+        _request(headers={"origin": "https://dashboard.example"}),
+        user,
+    ) == "csrf-token"
+    for headers in ({}, {"origin": "https://attacker.example"}):
+        with pytest.raises(HTTPException) as denied:
+            auth.get_csrf_token(_request(headers=headers), user)
+        assert denied.value.status_code == 403
 
 
 def test_rate_limit_blocks_requests_after_configured_window_limit(monkeypatch):

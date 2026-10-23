@@ -7,10 +7,10 @@ const apiUrl = (
 
 export const apiBaseUrl = apiUrl;
 
+let csrfSecret = "";
+
 function csrfToken() {
-  if (typeof document === "undefined") return "";
-  const match = document.cookie.match(/(?:^|;\s*)reviewpilot_csrf=([^;]+)/);
-  return match ? decodeURIComponent(match[1]) : "";
+  return csrfSecret;
 }
 
 async function apiFetch(url, options = {}) {
@@ -25,12 +25,11 @@ async function apiFetch(url, options = {}) {
     headers,
     credentials: "include",
   });
-  if (
-    response.status === 401
-    && !url.endsWith("/v1/auth/me")
-    && typeof window !== "undefined"
-  ) {
-    window.dispatchEvent(new Event("reviewpilot:session-expired"));
+  if (response.status === 401) {
+    csrfSecret = "";
+    if (!url.endsWith("/v1/auth/me") && typeof window !== "undefined") {
+      window.dispatchEvent(new Event("reviewpilot:session-expired"));
+    }
   }
   return response;
 }
@@ -149,6 +148,16 @@ export async function getCurrentUser() {
   if (!response.ok) {
     throw new Error(typeof body.detail === "string" ? body.detail : "Could not verify the session.");
   }
+  const csrfResponse = await apiFetch(`${apiUrl}/v1/auth/csrf`);
+  const csrfBody = await readResponseBody(csrfResponse);
+  if (!csrfResponse.ok || typeof csrfBody.csrf_token !== "string" || !csrfBody.csrf_token) {
+    throw new Error(
+      typeof csrfBody.detail === "string"
+        ? csrfBody.detail
+        : "Could not establish a secure session.",
+    );
+  }
+  csrfSecret = csrfBody.csrf_token;
   return body.user;
 }
 

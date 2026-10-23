@@ -91,3 +91,25 @@ def test_sensitive_api_rejects_unauthenticated_requests():
     finally:
         app.dependency_overrides[main.get_current_user] = lambda: TEST_USER
     assert response.status_code == 401
+
+
+def test_csrf_bootstrap_allows_only_configured_cors_origin(monkeypatch):
+    monkeypatch.setenv("WEB_ORIGIN", "http://localhost:5173")
+    user = AuthenticatedUser(
+        1, 123, "test-user", "Test User", "", "user-token", "session", "csrf", "csrf-secret"
+    )
+    app.dependency_overrides[main.get_current_user] = lambda: user
+    allowed = client.get(
+        "/v1/auth/csrf",
+        headers={"Origin": "http://localhost:5173"},
+    )
+    denied = client.get(
+        "/v1/auth/csrf",
+        headers={"Origin": "https://attacker.example"},
+    )
+
+    assert allowed.status_code == 200
+    assert allowed.json() == {"csrf_token": "csrf-secret"}
+    assert allowed.headers["cache-control"] == "no-store"
+    assert allowed.headers["access-control-allow-origin"] == "http://localhost:5173"
+    assert denied.status_code == 403

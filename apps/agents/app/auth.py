@@ -39,6 +39,7 @@ class AuthenticatedUser:
     access_token: str
     session_hash: str
     csrf_hash: str
+    csrf_token: str = ""
 
     def public_profile(self) -> dict[str, Any]:
         return {
@@ -284,11 +285,19 @@ def _load_user(request: Request, database: ReviewDatabase | None = None) -> Auth
         access_token=access_token,
         session_hash=session["session_hash"],
         csrf_hash=session["csrf_hash"],
+        csrf_token=csrf_secret,
     )
 
 
 def get_current_user(request: Request) -> AuthenticatedUser:
     return _load_user(request)
+
+
+def get_csrf_token(request: Request, user: AuthenticatedUser) -> str:
+    origin = request.headers.get("origin", "").rstrip("/")
+    if not origin or not hmac.compare_digest(origin, _web_origin()):
+        raise HTTPException(status_code=403, detail="Request origin is not allowed.")
+    return user.csrf_token
 
 
 def authorize_repository(

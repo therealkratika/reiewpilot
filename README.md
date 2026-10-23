@@ -201,9 +201,12 @@ therefore excluded from the user-scoped review-history endpoint.
 All sensitive API routes require a valid session. Every repository operation
 checks the user's current GitHub repository permissions; publication requires
 write permission. Mutating browser requests must send the CSRF cookie value in
-`X-CSRF-Token`. CORS is restricted to the configured `WEB_ORIGIN` and is not
-used as authentication. The API rate limiter uses Redis in the deployed
-configuration.
+`X-CSRF-Token`. The frontend obtains that token from the authenticated
+`GET /v1/auth/csrf` endpoint and keeps it in memory; the endpoint requires the
+exact configured `Origin`, returns `Cache-Control: no-store`, and works when
+the dashboard and API have different origins. CORS is restricted to the
+configured `WEB_ORIGIN` and is not used as authentication. The API rate
+limiter uses Redis in the deployed configuration.
 
 To approve a proposed fix, the dashboard first asks the server to create an
 approval record for the authenticated user and the current PR head SHA. The
@@ -223,6 +226,7 @@ The interactive OpenAPI reference is available at `/docs`.
 | `GET /v1/auth/login` | Start GitHub App OAuth login. |
 | `GET /v1/auth/callback` | Validate OAuth state and establish a secure session. |
 | `GET /v1/auth/me` | Return the authenticated user's public profile. |
+| `GET /v1/auth/csrf` | Return the session-bound CSRF token to the configured browser origin; response is not cacheable. |
 | `POST /v1/auth/logout` | Revoke the current session; requires CSRF token. |
 | `POST /v1/github/webhooks` | Verify and enqueue supported GitHub pull-request events. |
 | `GET /v1/github/jobs/{job_id}` | Read persisted and RQ queue status after repository authorization. |

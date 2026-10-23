@@ -15,6 +15,7 @@ from .auth import (
     authorize_repository,
     complete_github_login,
     enforce_anonymous_rate_limit,
+    get_csrf_token,
     get_current_user,
     start_github_login,
 )
@@ -128,6 +129,18 @@ def github_oauth_callback(request: Request, code: str | None = None, state: str 
 @app.get("/v1/auth/me")
 def auth_me(user: AuthenticatedUser = Depends(get_current_user)):
     return {"authenticated": True, "user": user.public_profile()}
+
+
+@app.get("/v1/auth/csrf")
+def auth_csrf(
+    request: Request,
+    user: AuthenticatedUser = Depends(get_current_user),
+):
+    token = get_csrf_token(request, user)
+    return JSONResponse(
+        content={"csrf_token": token},
+        headers={"Cache-Control": "no-store"},
+    )
 
 
 @app.post("/v1/auth/logout")

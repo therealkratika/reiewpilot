@@ -10,15 +10,9 @@ import {
 } from "../src/services/api.js";
 
 const originalFetch = globalThis.fetch;
-const originalDocument = globalThis.document;
 
 afterEach(() => {
   globalThis.fetch = originalFetch;
-  if (originalDocument === undefined) {
-    delete globalThis.document;
-  } else {
-    globalThis.document = originalDocument;
-  }
 });
 
 function response({ ok, status = 400, contentType = "application/json", body }) {
@@ -66,22 +60,30 @@ test("expired sessions are reported as signed out", async () => {
   assert.equal(await getCurrentUser(), null);
 });
 
-test("logout invalidates the session with the CSRF header", async () => {
-  globalThis.document = { cookie: "reviewpilot_csrf=csrf-token" };
-  let request;
+test("CSRF bootstrap supports split origins and logout uses the in-memory token", async () => {
+  const requests = [];
   globalThis.fetch = async (url, options) => {
-    request = { url, options };
+    requests.push({ url, options });
+    if (url.endsWith("/v1/auth/me")) {
+      return response({ ok: true, body: { user: { username: "octocat" } } });
+    }
+    if (url.endsWith("/v1/auth/csrf")) {
+      return response({ ok: true, body: { csrf_token: "csrf-token" } });
+    }
     return response({ ok: true, body: { authenticated: false } });
   };
+  await getCurrentUser();
   await logout();
-  assert.equal(request.options.method, "POST");
-  assert.equal(request.options.credentials, "include");
-  assert.equal(request.options.headers.get("X-CSRF-Token"), "csrf-token");
+  assert.match(requests[1].url, /\/v1\/auth\/csrf$/);
+  assert.equal(requests[1].options.credentials, "include");
+  assert.match(requests[1].url, /^http:\/\/localhost:8000/);
+  assert.equal(requests[2].options.method, "POST");
+  assert.equal(requests[2].options.credentials, "include");
+  assert.equal(requests[2].options.headers.get("X-CSRF-Token"), "csrf-token");
 });
 
 test("fix approval uses the server-issued record before publication", async () => {
   const requests = [];
-  globalThis.document = { cookie: "reviewpilot_csrf=csrf-token" };
   globalThis.fetch = async (url, options) => {
     requests.push({ url, options });
     return requests.length === 1
