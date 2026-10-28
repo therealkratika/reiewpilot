@@ -324,6 +324,7 @@ class ReviewDatabase:
                 Repository.id.label("repository_id"),
                 Repository.owner,
                 Repository.name.label("repo"),
+                FixProposal.publication_status,
             )
             .join(ReviewHistory, ReviewHistory.id == FixProposal.review_id)
             .join(PullRequest, PullRequest.id == ReviewHistory.pull_request_id)
@@ -369,11 +370,12 @@ class ReviewDatabase:
                     FixProposal.__table__.update()
                     .where(
                         FixProposal.id == fix_proposal_id,
-                        FixProposal.publication_status.in_(("pending", "failed")),
+                        FixProposal.publication_status == "pending",
                     )
                     .values(
                         publication_status="publishing",
                         publication_attempted_at=now,
+                        publication_attempt_count=FixProposal.publication_attempt_count + 1,
                         publication_branch=branch,
                         publication_error=None,
                         commit_sha=None,
@@ -400,6 +402,52 @@ class ReviewDatabase:
         except _PublicationStartRejected:
             return False
 
+    def start_fix_retry(
+        self,
+        fix_proposal_id: int,
+        user_id: int,
+        expected_head_sha: str,
+        branch: str,
+        now: datetime,
+    ) -> bool:
+        self.initialize()
+        authorized_approval = (
+            select(FixApproval.id)
+            .join(FixProposal, FixProposal.id == FixApproval.fix_proposal_id)
+            .join(ReviewHistory, ReviewHistory.id == FixProposal.review_id)
+            .join(PullRequest, PullRequest.id == ReviewHistory.pull_request_id)
+            .where(
+                FixApproval.fix_proposal_id == FixProposal.id,
+                FixApproval.user_id == user_id,
+                FixApproval.consumed_at.is_not(None),
+                FixApproval.head_sha == expected_head_sha,
+                ReviewHistory.head_sha == FixApproval.head_sha,
+                FixApproval.repository_id == PullRequest.repository_id,
+                FixApproval.pull_number == PullRequest.number,
+            )
+            .exists()
+        )
+        with Session(self.engine) as session, session.begin():
+            result = session.execute(
+                FixProposal.__table__.update()
+                .where(
+                    FixProposal.id == fix_proposal_id,
+                    FixProposal.publication_status == "failed",
+                    FixProposal.publication_branch == branch,
+                    authorized_approval,
+                )
+                .values(
+                    publication_status="publishing",
+                    publication_attempted_at=now,
+                    publication_attempt_count=FixProposal.publication_attempt_count + 1,
+                    publication_error=None,
+                    commit_sha=None,
+                    commit_url=None,
+                    updated_at=now,
+                )
+            )
+            return result.rowcount == 1
+
     def get_fix_reconciliation(
         self,
         fix_proposal_id: int,
@@ -410,6 +458,7 @@ class ReviewDatabase:
             select(
                 FixProposal.id.label("fix_proposal_id"),
                 FixProposal.publication_status,
+                FixProposal.publication_attempt_count,
                 FixProposal.publication_branch,
                 FixProposal.publication_error,
                 FixProposal.commit_sha,

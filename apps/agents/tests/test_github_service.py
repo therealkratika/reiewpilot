@@ -420,6 +420,58 @@ def test_reconcile_finds_commit_created_before_timeout():
     assert client.file_refs == ["abcdef1234567", "fedcba9876543"]
 
 
+def test_reconcile_matches_stable_proposal_marker():
+    client = FakeReconciliationGitHub(
+        current_sha="fedcba9876543",
+        commits=[
+            {
+                "sha": "fedcba9876543",
+                "parents": [{"sha": "abcdef1234567"}],
+                "html_url": "https://example.invalid/commit/fedcba9876543",
+            }
+        ],
+    )
+    client.commit_details["commit"] = {
+        "message": (
+            "Apply ReviewPilot fix: src/example.js\n\n"
+            "ReviewPilot-Proposal-ID: 22"
+        )
+    }
+
+    result = reconcile_fix_publication(
+        proposal_id=22,
+        **reconciliation_args(client),
+    )
+
+    assert result["status"] == "found"
+    assert result["commit_sha"] == "fedcba9876543"
+
+
+def test_reconcile_rejects_marker_for_another_proposal():
+    client = FakeReconciliationGitHub(
+        current_sha="fedcba9876543",
+        commits=[
+            {
+                "sha": "fedcba9876543",
+                "parents": [{"sha": "abcdef1234567"}],
+            }
+        ],
+    )
+    client.commit_details["commit"] = {
+        "message": (
+            "Apply ReviewPilot fix: src/example.js\n\n"
+            "ReviewPilot-Proposal-ID: 99"
+        )
+    }
+
+    result = reconcile_fix_publication(
+        proposal_id=22,
+        **reconciliation_args(client),
+    )
+
+    assert result["status"] == "not_found"
+
+
 def test_reconcile_commit_absent_and_head_unchanged():
     client = FakeReconciliationGitHub()
 

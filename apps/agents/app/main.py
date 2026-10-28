@@ -4,6 +4,7 @@ import os
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from typing import Any
 from dotenv import load_dotenv
 from fastapi import Depends, FastAPI, HTTPException, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
@@ -671,6 +672,11 @@ def publish_github_fix(
             status_code=409,
             detail="This fix has an unknown publication outcome. Reconcile it before any further action.",
         )
+    if approval["publication_status"] != "pending":
+        raise HTTPException(
+            status_code=409,
+            detail="This fix is not eligible for initial publication. Use the retry operation for a failed publication.",
+        )
     expires_at = datetime.fromisoformat(approval["expires_at"])
     if expires_at.tzinfo is None:
         expires_at = expires_at.replace(tzinfo=timezone.utc)
@@ -742,7 +748,10 @@ def publish_github_fix(
             expected_head_sha=approval["head_sha"],
             file_path=approval["file_path"],
             updated_code=approval["updated_code"],
-            commit_message=f"Apply ReviewPilot fix: {approval['file_path']}",
+            commit_message=(
+                f"Apply ReviewPilot fix: {approval['file_path']}\n\n"
+                f"ReviewPilot-Proposal-ID: {approval['fix_proposal_id']}"
+            ),
             dry_run=payload.dry_run,
             client=client,
             before_publish=verify_and_consume_approval if not payload.dry_run else None,
@@ -846,6 +855,165 @@ def publish_github_fix(
         ) from exc
 
 
+@app.post("/v1/github/fixes/{fix_proposal_id}/retry")
+def retry_github_fix_publication(
+    fix_proposal_id: int,
+    user: AuthenticatedUser = Depends(get_current_user),
+):
+    database = ReviewDatabase()
+    publication_started = False
+    publication = database.get_fix_reconciliation(fix_proposal_id, user.id)
+    if publication is None:
+        raise HTTPException(status_code=404, detail="Fix publication was not found.")
+    if publication["publication_status"] == "published":
+        raise HTTPException(status_code=409, detail="This fix has already been published.")
+    if publication["publication_status"] == "outcome_unknown":
+        raise HTTPException(
+            status_code=409,
+            detail="The publication outcome remains unknown. Reconcile it or investigate manually before retrying.",
+        )
+    if publication["publication_status"] != "failed":
+        raise HTTPException(
+            status_code=409,
+            detail="Only a definitely failed publication can be retried.",
+        )
+    if not publication["publication_branch"]:
+        raise HTTPException(
+            status_code=409,
+            detail="The original publication branch is unavailable; manual investigation is required.",
+        )
+
+    try:
+        client = authorize_repository(
+            user,
+            publication["owner"],
+            publication["repo"],
+            write=True,
+        )
+        current_pr = client.get_pull_request(
+            publication["owner"],
+            publication["repo"],
+            publication["pull_number"],
+        )
+        current_head = current_pr.get("head") or {}
+        if (
+            current_pr.get("state") != "open"
+            or current_head.get("sha") != publication["expected_head_sha"]
+            or current_head.get("ref") != publication["publication_branch"]
+        ):
+            raise HTTPException(
+                status_code=409,
+                detail="The PR head or branch changed after approval. Generate a new fix proposal.",
+            )
+
+        def verify_and_start_retry(service_sha: str) -> None:
+            if service_sha != publication["expected_head_sha"]:
+                raise HTTPException(status_code=409, detail="The PR changed before the fix could be retried.")
+            latest = client.get_pull_request(
+                publication["owner"],
+                publication["repo"],
+                publication["pull_number"],
+            )
+            latest_head = latest.get("head") or {}
+            if (
+                latest.get("state") != "open"
+                or latest_head.get("sha") != publication["expected_head_sha"]
+                or latest_head.get("ref") != publication["publication_branch"]
+            ):
+                raise HTTPException(
+                    status_code=409,
+                    detail="The PR head or branch changed before the fix could be retried.",
+                )
+            if not database.start_fix_retry(
+                fix_proposal_id,
+                user.id,
+                publication["expected_head_sha"],
+                publication["publication_branch"],
+                datetime.now(timezone.utc),
+            ):
+                raise HTTPException(
+                    status_code=409,
+                    detail="The publication is no longer eligible for retry.",
+                )
+            nonlocal publication_started
+            publication_started = True
+
+        database.record_audit_event(
+            user_id=user.id,
+            action="fix.retry",
+            owner=publication["owner"],
+            repo=publication["repo"],
+            pull_number=publication["pull_number"],
+            resource_id=str(fix_proposal_id),
+            outcome="requested",
+            created_at=datetime.now(timezone.utc),
+        )
+        result = publish_fix(
+            owner=publication["owner"],
+            repo=publication["repo"],
+            pull_number=publication["pull_number"],
+            expected_head_sha=publication["expected_head_sha"],
+            file_path=publication["file_path"],
+            updated_code=publication["updated_code"],
+            commit_message=(
+                f"Apply ReviewPilot fix: {publication['file_path']}\n\n"
+                f"ReviewPilot-Proposal-ID: {fix_proposal_id}"
+            ),
+            dry_run=False,
+            client=client,
+            before_publish=verify_and_start_retry,
+            expected_branch=publication["publication_branch"],
+        )
+        if result.get("status") == "published":
+            database.update_fix_publication(
+                fix_proposal_id,
+                {**result, "status": "published", "error_message": None},
+                expected_status="publishing",
+            )
+        return JSONResponse(content=result, status_code=409 if result["status"] in {
+            "stale_head_sha", "stale_branch", "closed_pr"
+        } else 200)
+    except GitHubCommitOutcomeUnknown as exc:
+        if publication_started:
+            database.update_fix_publication(
+                fix_proposal_id,
+                {"status": "outcome_unknown", "error_message": str(exc)},
+                expected_status="publishing",
+            )
+        raise HTTPException(
+            status_code=502,
+            detail="GitHub commit outcome is unknown. Reconcile it before taking further action.",
+        ) from exc
+    except GitHubAPIError as exc:
+        if publication_started:
+            database.update_fix_publication(
+                fix_proposal_id,
+                {"status": "failed", "error_message": str(exc)},
+                expected_status="publishing",
+            )
+        status = exc.status_code if exc.status_code in (
+            400, 401, 403, 404, 409, 422, 429
+        ) else 502
+        raise HTTPException(status_code=status, detail=str(exc)) from exc
+    except HTTPException:
+        raise
+    except Exception as exc:
+        if publication_started:
+            database.update_fix_publication(
+                fix_proposal_id,
+                {
+                    "status": "outcome_unknown",
+                    "error_message": "GitHub commit outcome is unknown due to an unexpected interruption.",
+                },
+                expected_status="publishing",
+            )
+        logger.exception("GitHub fix retry failed")
+        raise HTTPException(
+            status_code=502,
+            detail="GitHub fix retry failed. Check server logs.",
+        ) from exc
+
+
 @app.post("/v1/github/fixes/{fix_proposal_id}/reconcile")
 def reconcile_github_fix_publication(
     fix_proposal_id: int,
@@ -935,6 +1103,7 @@ def reconcile_github_fix_publication(
 
     try:
         result = reconcile_fix_publication(
+            proposal_id=fix_proposal_id,
             owner=publication["owner"],
             repo=publication["repo"],
             pull_number=publication["pull_number"],
@@ -1026,6 +1195,16 @@ def approve_fix_proposal(
     proposal = database.get_fix_proposal(fix_proposal_id)
     if proposal is None:
         raise HTTPException(status_code=404, detail="Fix proposal was not found.")
+    if proposal["publication_status"] == "outcome_unknown":
+        raise HTTPException(
+            status_code=409,
+            detail="The publication outcome is unknown. Reconcile it before creating another approval.",
+        )
+    if proposal["publication_status"] != "pending":
+        raise HTTPException(
+            status_code=409,
+            detail="This fix is not eligible for a new approval. Use the retry operation if publication failed.",
+        )
     try:
         client = authorize_repository(
             user,

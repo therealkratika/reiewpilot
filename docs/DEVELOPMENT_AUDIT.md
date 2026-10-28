@@ -1,6 +1,6 @@
 # ReviewPilot Development Audit
 
-**Updated:** 2026-11-25
+**Updated:** 2026-12-03
 **Scope:** Current application architecture, AI/GitHub workflows, reliability,
 storage, frontend, CI, dependencies, containers, deployment files, and user
 documentation.
@@ -18,14 +18,13 @@ services. Render configures the API and worker with managed database and
 Redis-compatible services. `apps/api` remains a separate Express scaffold,
 not part of the primary flow.
 
-**Highest priority:** The API has no caller authentication or
-repository-scoped authorization. The GitHub webhook is signature-verified,
-but other routes can expose PR data, consume Gemini/GitHub quotas, publish
-reviews, or create commits using the server credential. The request's
-`approved` boolean is not server-verifiable human authorization. Do not
-expose write-capable routes to untrusted callers or the public internet until
-server-side authentication, authorization, repository restrictions, and
-rate/cost controls are implemented.
+**Publication reliability:** GitHub fix publication now requires an
+authenticated user, repository write permission, a persisted approval bound
+to the exact proposal, and a current PR head check. Publication outcomes are
+persisted; ambiguous outcomes require reconciliation, and retries are
+user-initiated and limited to definite failures. Retries use an atomic
+publication-state transition and GitHub's expected-head check. Ambiguous
+outcomes are never retried automatically or unlocked by a new approval.
 
 ## Audit checklist
 
@@ -34,8 +33,8 @@ rate/cost controls are implemented.
 | Pull-request retrieval and analysis | FastAPI fetches PR metadata, diff, and paginated changed files; Gemini returns structured findings which are validated against added lines. | Partial | No caller auth or model-cost limits. Finding-range checks do not prove every line in a multiline comment range is valid. | Add authorization, quotas, and tests for edge-case diffs and full comment-range rules. | `apps/agents/app/pipeline.py`, `reviewer.py`, `diff_parser.py`, `github_client.py`, `main.py` |
 | Fix proposal and patch scope | Gemini proposes a complete file with assumptions/tests; workflow generates a unified diff and checks that only the requested file is targeted. | Partial | Structural scope validation is not semantic validation; proposed fixes are not guaranteed safe or correct. | Preserve explicit review, tests, and approval; show original and updated content together and report validation limits. | `apps/agents/app/fixer.py`, `workflow.py`, `schemas.py`, `apps/web/src/pages/Dashboard.jsx` |
 | GitHub review publication | Explicit route validates current SHA and added-line comment locations, scans paginated reviews for an idempotency marker, and supports dry-run. | Partial | Route accepts caller-provided review content without auth. Marker lookup is not atomic across concurrent publishers. | Authenticate/authorize publishers, bind content to persisted review results, and make publication idempotency concurrency-safe. | `apps/agents/app/github_service.py`, `github_client.py`, `main.py` |
-| GitHub fix publication | Fix route checks open PR, current SHA, changed-file membership, and human-confirmation boolean; GraphQL commit uses expected head SHA and changes one file. | Partial | Client can set `approved: true`; there is no user identity or repository authorization. Server token may have write access. | Block public use pending authenticated approval and scoped credentials; audit every write operation. | `apps/agents/app/github_service.py`, `github_client.py`, `schemas.py`, `main.py`, `apps/web/src/pages/Dashboard.jsx` |
-| API security | Webhook HMAC and CORS are configured; payload schemas impose field limits. | Missing | Non-webhook routes have no caller authentication, repository allowlist, or rate limiting. CORS is not an access-control boundary. | Treat as a production release blocker; implement identity, repository permissions, abuse controls, and audit logging. | `apps/agents/app/main.py`, `schemas.py`, `apps/web/src/services/api.js` |
+| GitHub fix publication | Authenticated routes bind approval to the exact proposal, enforce repository write permission and current PR head/branch, persist outcomes, and use GraphQL `expectedHeadOid`. A manual retry endpoint accepts only definite failures; reconciliation is read-only. | Partial | A timeout or unclassified GraphQL mutation error remains `outcome_unknown` pending reconciliation/manual investigation. A “not found” reconciliation result does not authorize retry. | Keep unknown outcomes blocked; retain the stable proposal marker and atomic state transition; monitor and test PostgreSQL migrations in deployment. | `apps/agents/app/github_service.py`, `github_client.py`, `database.py`, `models.py`, `main.py`, `apps/agents/migrations/`, `apps/agents/tests/` |
+| API security | OAuth sessions, CSRF validation, repository permission checks, approval ownership, and request rate limits protect authenticated write workflows; webhook HMAC and CORS are configured. | Partial | CORS is not an access-control boundary; authorization and credential scope still depend on deployed GitHub permissions and route-level checks. | Keep authentication, CSRF, repository authorization, and audit tests mandatory for every new write route. | `apps/agents/app/auth.py`, `main.py`, `schemas.py`, `apps/agents/tests/test_auth.py` |
 | Webhook signature and event handling | Raw-body HMAC verification, PR action filtering, bounded request body, and durable queue enqueueing are implemented. | Complete | Delivery is deduplicated by repository/PR/head SHA, regardless of action; this is intentional for the same reviewed head but means a completed head is not revisited. | Keep behavior documented and introduce a database retention/reenqueue policy if long-term event history grows or same-head reruns are needed. | `apps/agents/app/webhook.py`, `main.py`, `job_queue.py`, `apps/agents/tests/test_webhook.py` |
 | Durable jobs and worker leases | RQ stores jobs in Redis; retries use scheduled intervals; independent worker uses token-fenced lease claim/refresh/release and checks ownership before publishing. | Partial | Actual Redis/process-kill recovery and provider outage behavior have not been integration-tested in deployment. Redis durability depends on the selected service. | Verify Redis persistence/recovery guarantees and monitor failed jobs, retries, worker health, and queue depth. | `apps/agents/app/job_queue.py`, `tasks.py`, `worker.py`, `webhook.py`, `render.yaml` |
 | Database persistence | Alembic migrations and SQLAlchemy models persist repositories, PRs, jobs, reviews, findings, fixes, and publication status; SQLite is local fallback and PostgreSQL is shared deployment storage. | Partial | Application job/dedup records have no expiry; PostgreSQL deployment migration was not verified against a live server in this audit. | Establish retention and backup policies; test migrations against the deployed PostgreSQL major version before rollout. | `apps/agents/app/database.py`, `models.py`, `apps/agents/migrations/`, `docker-compose.yml`, `render.yaml` |
@@ -51,7 +50,7 @@ rate/cost controls are implemented.
 
 ## Verification
 
-- Backend: `cd apps/agents && python3 -m pytest -q` — **78 passed**.
+- Backend: `cd apps/agents && python3 -m pytest -q` — **132 passed** on 2026-12-03.
 - Frontend: `cd apps/web && npm test` — **4 passed**.
 - Frontend: `cd apps/web && npm run build` — **passed**.
 - Express scaffold: `cd apps/api && npm run typecheck` — **passed** with Zod 4.6.7.

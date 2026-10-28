@@ -261,6 +261,7 @@ class GitHubClient:
 
     def create_commit_on_branch(self, owner, repo, branch, expected_head_sha, path, content, message):
         self._validate_file_path(path)
+        headline, separator, body = message.partition("\n\n")
         query = """
         mutation CreateCommit($input: CreateCommitOnBranchInput!) {
           createCommitOnBranch(input: $input) {
@@ -272,7 +273,10 @@ class GitHubClient:
             "input": {
                 "branch": {"repositoryNameWithOwner": f"{owner}/{repo}", "branchName": branch},
                 "expectedHeadOid": expected_head_sha,
-                "message": {"headline": message},
+                "message": {
+                    "headline": headline,
+                    **({"body": body} if separator else {}),
+                },
                 "fileChanges": {
                     "additions": [{
                         "path": path,
@@ -306,7 +310,7 @@ class GitHubClient:
                 raise GitHubAPIError(409, "The PR head changed before the commit was created.")
             if "permission" in message_text.lower() or "forbidden" in message_text.lower():
                 raise GitHubAPIError(403, "GitHub token lacks permission to create commits.")
-            raise GitHubAPIError(502, "GitHub commit creation failed.")
+            raise GitHubCommitOutcomeUnknown()
         commit = (data.get("data") or {}).get("createCommitOnBranch", {}).get("commit")
         if not isinstance(commit, dict) or not isinstance(commit.get("oid"), str):
             raise GitHubCommitOutcomeUnknown()

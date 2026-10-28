@@ -161,3 +161,54 @@ def test_commit_request_timeout_is_classified_as_unknown(monkeypatch):
             "updated",
             "Apply fix",
         )
+
+
+def test_commit_request_sends_stable_proposal_marker_in_message_body(monkeypatch):
+    client = GitHubClient(token="test-token")
+    response = Mock()
+    response.ok = True
+    response.json.return_value = {
+        "data": {"createCommitOnBranch": {"commit": {"oid": "commit-sha", "url": "commit-url"}}}
+    }
+    calls = []
+
+    def fake_post(*args, **kwargs):
+        calls.append(kwargs["json"]["variables"]["input"])
+        return response
+
+    monkeypatch.setattr("app.github_client.requests.post", fake_post)
+    client.create_commit_on_branch(
+        "acme",
+        "widgets",
+        "feature",
+        "a" * 40,
+        "src/index.js",
+        "updated",
+        "Apply ReviewPilot fix: src/index.js\n\nReviewPilot-Proposal-ID: 22",
+    )
+
+    request_input = calls[0]
+    assert request_input["expectedHeadOid"] == "a" * 40
+    assert request_input["message"] == {
+        "headline": "Apply ReviewPilot fix: src/index.js",
+        "body": "ReviewPilot-Proposal-ID: 22",
+    }
+
+
+def test_unclassified_graphql_mutation_error_is_ambiguous(monkeypatch):
+    client = GitHubClient(token="test-token")
+    response = Mock()
+    response.ok = True
+    response.json.return_value = {"errors": [{"message": "Internal resolver failure"}]}
+    monkeypatch.setattr("app.github_client.requests.post", lambda *_args, **_kwargs: response)
+
+    with pytest.raises(GitHubCommitOutcomeUnknown):
+        client.create_commit_on_branch(
+            "acme",
+            "widgets",
+            "feature",
+            "a" * 40,
+            "src/index.js",
+            "updated",
+            "Apply fix",
+        )

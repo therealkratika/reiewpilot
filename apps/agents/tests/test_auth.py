@@ -1,4 +1,6 @@
 from datetime import datetime, timedelta, timezone
+from concurrent.futures import ThreadPoolExecutor
+from threading import Lock
 from urllib.parse import parse_qs, urlparse
 
 import pytest
@@ -325,6 +327,7 @@ def test_authenticated_user_can_create_current_head_approval(monkeypatch):
         "pull_number": 2,
         "head_sha": "a" * 40,
         "repository_id": 99,
+        "publication_status": "pending",
     }
     persisted = {}
     audit_events = []
@@ -542,6 +545,236 @@ def test_unknown_fix_publication_cannot_be_published_again(monkeypatch):
         )
     assert denied.value.status_code == 409
     assert "Reconcile" in denied.value.detail
+
+
+def _retry_publication_record(status="failed"):
+    return {
+        "fix_proposal_id": 22,
+        "publication_status": status,
+        "publication_branch": "feature",
+        "expected_head_sha": "a" * 40,
+        "proposal_head_sha": "a" * 40,
+        "owner": "acme",
+        "repo": "widgets",
+        "pull_number": 2,
+        "file_path": "src/index.js",
+        "updated_code": "updated",
+        "patch": "stored patch",
+        "commit_sha": None,
+        "commit_url": None,
+    }
+
+
+class RetryFakeDatabase:
+    def __init__(self, record):
+        self.record = record
+        self.attempt_count = 1
+        self.lock = Lock()
+        self.updates = []
+
+    def get_fix_reconciliation(self, proposal_id, user_id):
+        assert proposal_id == 22
+        assert user_id == 7
+        return {**self.record, "publication_attempt_count": self.attempt_count}
+
+    def start_fix_retry(self, proposal_id, user_id, expected_head_sha, branch, now):
+        assert (proposal_id, user_id, expected_head_sha, branch) == (
+            22, 7, "a" * 40, "feature"
+        )
+        with self.lock:
+            if self.record["publication_status"] != "failed":
+                return False
+            self.record["publication_status"] = "publishing"
+            self.attempt_count += 1
+            return True
+
+    def update_fix_publication(self, proposal_id, values, **kwargs):
+        assert proposal_id == 22
+        self.updates.append((values, kwargs))
+        self.record["publication_status"] = values["status"]
+        self.record.update(values)
+        return True
+
+    def record_audit_event(self, **_values):
+        pass
+
+
+class RetryFakeGitHub:
+    def __init__(self, sha="a" * 40):
+        self.sha = sha
+        self.commits = []
+        self.lock = Lock()
+
+    def get_pull_request(self, *_args):
+        return {"state": "open", "head": {"sha": self.sha, "ref": "feature"}}
+
+    def get_pull_files(self, *_args):
+        return [{"filename": "src/index.js"}]
+
+    def create_commit_on_branch(self, *args):
+        with self.lock:
+            self.commits.append(args)
+        return {"oid": "b" * 40, "url": "https://github.com/acme/widgets/commit"}
+
+
+def test_explicit_retry_after_definite_failure_publishes_and_persists_attempt(monkeypatch):
+    user = AuthenticatedUser(7, 707, "user", "User", "", "token", "session", "csrf")
+    database = RetryFakeDatabase(_retry_publication_record())
+    github = RetryFakeGitHub()
+    monkeypatch.setattr(main, "ReviewDatabase", lambda: database)
+    monkeypatch.setattr(main, "authorize_repository", lambda *_args, **_kwargs: github)
+
+    response = main.retry_github_fix_publication(22, user)
+
+    assert response.status_code == 200
+    assert b'"status":"published"' in response.body
+    assert database.record["publication_status"] == "published"
+    assert database.attempt_count == 2
+    assert len(github.commits) == 1
+    assert github.commits[0][-1] == (
+        "Apply ReviewPilot fix: src/index.js\n\nReviewPilot-Proposal-ID: 22"
+    )
+
+
+@pytest.mark.parametrize("status", ["pending", "publishing", "published", "outcome_unknown"])
+def test_retry_rejects_ineligible_publication_states(monkeypatch, status):
+    user = AuthenticatedUser(7, 707, "user", "User", "", "token", "session", "csrf")
+    database = RetryFakeDatabase(_retry_publication_record(status))
+    monkeypatch.setattr(main, "ReviewDatabase", lambda: database)
+    monkeypatch.setattr(
+        main,
+        "authorize_repository",
+        lambda *_args, **_kwargs: pytest.fail("Ineligible retries must not reach GitHub."),
+    )
+
+    with pytest.raises(HTTPException) as rejected:
+        main.retry_github_fix_publication(22, user)
+
+    assert rejected.value.status_code == 409
+
+
+def test_retry_rejects_changed_pr_head(monkeypatch):
+    user = AuthenticatedUser(7, 707, "user", "User", "", "token", "session", "csrf")
+    database = RetryFakeDatabase(_retry_publication_record())
+    github = RetryFakeGitHub(sha="c" * 40)
+    monkeypatch.setattr(main, "ReviewDatabase", lambda: database)
+    monkeypatch.setattr(main, "authorize_repository", lambda *_args, **_kwargs: github)
+
+    with pytest.raises(HTTPException) as rejected:
+        main.retry_github_fix_publication(22, user)
+
+    assert rejected.value.status_code == 409
+    assert database.record["publication_status"] == "failed"
+    assert github.commits == []
+
+
+def test_retry_timeout_records_unknown_and_blocks_another_retry(monkeypatch):
+    user = AuthenticatedUser(7, 707, "user", "User", "", "token", "session", "csrf")
+    database = RetryFakeDatabase(_retry_publication_record())
+    github = RetryFakeGitHub()
+
+    def timeout(*_args):
+        raise GitHubCommitOutcomeUnknown()
+
+    github.create_commit_on_branch = timeout
+    monkeypatch.setattr(main, "ReviewDatabase", lambda: database)
+    monkeypatch.setattr(main, "authorize_repository", lambda *_args, **_kwargs: github)
+
+    with pytest.raises(HTTPException) as unknown:
+        main.retry_github_fix_publication(22, user)
+
+    assert unknown.value.status_code == 502
+    assert database.record["publication_status"] == "outcome_unknown"
+    with pytest.raises(HTTPException) as blocked:
+        main.retry_github_fix_publication(22, user)
+    assert blocked.value.status_code == 409
+    assert database.attempt_count == 2
+
+
+def test_simultaneous_retry_requests_start_only_one_commit(monkeypatch):
+    user = AuthenticatedUser(7, 707, "user", "User", "", "token", "session", "csrf")
+    database = RetryFakeDatabase(_retry_publication_record())
+    github = RetryFakeGitHub()
+    monkeypatch.setattr(main, "ReviewDatabase", lambda: database)
+    monkeypatch.setattr(main, "authorize_repository", lambda *_args, **_kwargs: github)
+
+    def retry():
+        try:
+            return main.retry_github_fix_publication(22, user)
+        except HTTPException as error:
+            return error.status_code
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        results = list(executor.map(lambda _index: retry(), range(2)))
+
+    assert len(github.commits) == 1
+    assert database.attempt_count == 2
+    assert sum(result == 409 for result in results) == 1
+
+
+def test_user_cannot_retry_another_users_proposal(monkeypatch):
+    user = AuthenticatedUser(8, 808, "other", "Other", "", "token", "session", "csrf")
+
+    class FakeDatabase:
+        def get_fix_reconciliation(self, proposal_id, user_id):
+            assert (proposal_id, user_id) == (22, 8)
+            return None
+
+    monkeypatch.setattr(main, "ReviewDatabase", FakeDatabase)
+    monkeypatch.setattr(
+        main,
+        "authorize_repository",
+        lambda *_args, **_kwargs: pytest.fail("Unauthorized users must not reach GitHub."),
+    )
+    with pytest.raises(HTTPException) as denied:
+        main.retry_github_fix_publication(22, user)
+    assert denied.value.status_code == 404
+
+
+def test_new_approval_is_rejected_for_unknown_publication(monkeypatch):
+    user = AuthenticatedUser(7, 707, "user", "User", "", "token", "session", "csrf")
+    proposal = {
+        "publication_status": "outcome_unknown",
+    }
+
+    class FakeDatabase:
+        def get_fix_proposal(self, proposal_id):
+            assert proposal_id == 22
+            return proposal
+
+    monkeypatch.setattr(main, "ReviewDatabase", FakeDatabase)
+    monkeypatch.setattr(
+        main,
+        "authorize_repository",
+        lambda *_args, **_kwargs: pytest.fail("Unknown publications must block new approvals."),
+    )
+    with pytest.raises(HTTPException) as blocked:
+        main.approve_fix_proposal(22, user)
+    assert blocked.value.status_code == 409
+
+
+def test_expected_head_conflict_is_definite_failure_and_next_retry_checks_head(monkeypatch):
+    user = AuthenticatedUser(7, 707, "user", "User", "", "token", "session", "csrf")
+    database = RetryFakeDatabase(_retry_publication_record())
+    github = RetryFakeGitHub()
+
+    def conflict(*_args):
+        github.sha = "c" * 40
+        raise GitHubAPIError(409, "The PR head changed before the commit was created.")
+
+    github.create_commit_on_branch = conflict
+    monkeypatch.setattr(main, "ReviewDatabase", lambda: database)
+    monkeypatch.setattr(main, "authorize_repository", lambda *_args, **_kwargs: github)
+
+    with pytest.raises(HTTPException) as rejected:
+        main.retry_github_fix_publication(22, user)
+
+    assert rejected.value.status_code == 409
+    assert database.record["publication_status"] == "failed"
+    with pytest.raises(HTTPException) as stale:
+        main.retry_github_fix_publication(22, user)
+    assert stale.value.status_code == 409
+    assert database.attempt_count == 2
 
 
 def test_reconciliation_updates_exact_proposal_and_is_idempotent(monkeypatch):

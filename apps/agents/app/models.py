@@ -183,6 +183,9 @@ class FixProposal(Base):
     publication_attempted_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True)
     )
+    publication_attempt_count: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0
+    )
     publication_branch: Mapped[str | None] = mapped_column(String(255))
     publication_error: Mapped[str | None] = mapped_column(Text)
     commit_sha: Mapped[str | None] = mapped_column(String(64))

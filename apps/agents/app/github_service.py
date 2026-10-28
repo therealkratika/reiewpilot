@@ -213,6 +213,7 @@ def publish_fix(
 
 def reconcile_fix_publication(
     *,
+    proposal_id: int | None = None,
     owner: str,
     repo: str,
     pull_number: int,
@@ -276,6 +277,14 @@ def reconcile_fix_publication(
         message = (commit_message or "").splitlines()
         if not message or message[0] != f"Apply ReviewPilot fix: {path}":
             continue
+        if proposal_id is not None:
+            proposal_markers = [
+                line for line in message
+                if line.startswith("ReviewPilot-Proposal-ID:")
+            ]
+            expected_marker = f"ReviewPilot-Proposal-ID: {proposal_id}"
+            if proposal_markers and proposal_markers != [expected_marker]:
+                continue
         changed_files = commit.get("files")
         if not isinstance(changed_files, list) or not any(
             isinstance(item, dict) and item.get("filename") == path

@@ -1,4 +1,5 @@
 from datetime import datetime, timedelta, timezone
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from alembic import command
@@ -199,6 +200,7 @@ def test_fix_publication_updates_proposal_referenced_by_approval_when_matches_ex
         matching_other = session.get(FixProposal, second_proposal_id)
         consumed_approval = session.get(FixApproval, approval_id)
     assert publishing.publication_status == "publishing"
+    assert publishing.publication_attempt_count == 1
     assert publishing.publication_branch == "feature"
     assert publishing.publication_attempted_at.replace(tzinfo=timezone.utc) == started_at
     assert publishing.publication_error is None
@@ -337,6 +339,64 @@ def test_fix_reconciliation_is_scoped_to_consumed_user_approval(tmp_path):
         persisted_proposal = session.get(FixProposal, proposal_id)
     assert retry_approval.consumed_at is None
     assert persisted_proposal.publication_status == "outcome_unknown"
+
+
+def test_fix_retry_start_is_atomic_and_requires_owned_consumed_approval(tmp_path):
+    database = ReviewDatabase(tmp_path / "atomic-fix-retry.sqlite3")
+    now = datetime.now(timezone.utc)
+    user_id = database.upsert_github_user(
+        {"id": 707, "login": "retry-owner", "name": "Retry Owner", "avatar_url": ""},
+        now,
+    )
+    review_id = database.save_review_result(_event(), _result(), user_id=user_id)
+    proposal_id = database.get_fix_proposal_id(review_id)
+    proposal = database.get_fix_proposal(proposal_id)
+    approval_id = database.create_fix_approval(
+        fix_proposal_id=proposal_id,
+        user_id=user_id,
+        repository_id=proposal["repository_id"],
+        pull_number=proposal["pull_number"],
+        head_sha=proposal["head_sha"],
+        approved_at=now,
+        expires_at=now + timedelta(minutes=15),
+    )
+    assert database.start_fix_publication(
+        approval_id,
+        user_id,
+        proposal_id,
+        "feature",
+        now + timedelta(seconds=1),
+    )
+    database.update_fix_publication(
+        proposal_id,
+        {"status": "failed", "error_message": "Definite rejection."},
+        expected_status="publishing",
+    )
+
+    assert not database.start_fix_retry(
+        proposal_id,
+        user_id + 100,
+        _event()["head_sha"],
+        "feature",
+        now + timedelta(seconds=2),
+    )
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        results = list(executor.map(
+            lambda seconds: database.start_fix_retry(
+                proposal_id,
+                user_id,
+                _event()["head_sha"],
+                "feature",
+                now + timedelta(seconds=seconds),
+            ),
+            (3, 4),
+        ))
+
+    assert sum(results) == 1
+    with Session(database.engine) as session:
+        persisted = session.get(FixProposal, proposal_id)
+    assert persisted.publication_status == "publishing"
+    assert persisted.publication_attempt_count == 2
 
 
 def test_logout_revokes_session_and_persists_audit_record(tmp_path):
