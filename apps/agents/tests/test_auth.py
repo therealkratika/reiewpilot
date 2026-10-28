@@ -9,6 +9,7 @@ from starlette.requests import Request
 from app import auth, main
 from app.auth import AuthenticatedUser
 from app.database import ReviewDatabase
+from app.github_client import GitHubAPIError, GitHubCommitOutcomeUnknown
 from app.schemas import GitHubFixPublishInput, GitHubPublishInput
 
 
@@ -269,6 +270,7 @@ def test_stale_sha_approval_is_rejected(monkeypatch):
         "expires_at": (now + timedelta(minutes=5)).isoformat(),
         "head_sha": "old-sha",
         "proposal_head_sha": "new-sha",
+        "publication_status": "pending",
     }
 
     class FakeDatabase:
@@ -289,6 +291,7 @@ def test_current_pr_head_change_invalidates_an_approval(monkeypatch):
         "expires_at": (now + timedelta(minutes=5)).isoformat(),
         "head_sha": "a" * 40,
         "proposal_head_sha": "a" * 40,
+        "publication_status": "pending",
         "owner": "acme",
         "repo": "widgets",
         "pull_number": 2,
@@ -361,6 +364,7 @@ def test_valid_server_approval_is_rechecked_and_consumed_before_commit(monkeypat
         "expires_at": (now + timedelta(minutes=5)).isoformat(),
         "head_sha": "a" * 40,
         "proposal_head_sha": "a" * 40,
+        "publication_status": "pending",
         "owner": "acme",
         "repo": "widgets",
         "pull_number": 2,
@@ -369,22 +373,32 @@ def test_valid_server_approval_is_rechecked_and_consumed_before_commit(monkeypat
     }
 
     class FakeDatabase:
-        consumed = False
+        publication = {
+            "status": "pending",
+            "commit_sha": None,
+            "commit_url": None,
+            "publication_error": None,
+        }
         audit_events = []
 
         def get_fix_approval(self, _approval_id, _user_id):
             return record
 
-        def consume_fix_approval(self, *_args):
-            self.consumed = True
+        def start_fix_publication(self, approval_id, user_id, fix_proposal_id, branch, now):
+            assert (approval_id, user_id, fix_proposal_id) == (11, 7, 22)
+            assert branch == "feature"
+            self.publication.update({
+                "status": "publishing",
+                "publication_attempted_at": now,
+            })
             return True
 
         def record_audit_event(self, **values):
             self.audit_events.append(values)
 
-        def update_fix_publication(self, fix_proposal_id, publication):
+        def update_fix_publication(self, fix_proposal_id, publication, **_kwargs):
             assert fix_proposal_id == record["fix_proposal_id"]
-            assert publication["status"] == "published"
+            self.publication.update(publication)
 
     class FakeGitHub:
         commits = []
@@ -396,6 +410,7 @@ def test_valid_server_approval_is_rechecked_and_consumed_before_commit(monkeypat
             return [{"filename": "src/index.js"}]
 
         def create_commit_on_branch(self, *args):
+            assert database.publication["status"] == "publishing"
             self.commits.append(args)
             return {"oid": "b" * 40, "url": "https://github.com/acme/widgets/commit"}
 
@@ -414,6 +429,298 @@ def test_valid_server_approval_is_rechecked_and_consumed_before_commit(monkeypat
     )
     assert result.status_code == 200
     assert b'"status":"published"' in result.body
-    assert database.consumed is True
+    assert database.publication["status"] == "published"
+    assert database.publication["commit_sha"] == "b" * 40
+    assert database.publication["commit_url"] == "https://github.com/acme/widgets/commit"
+    assert database.publication["publication_attempted_at"] is not None
+    assert database.publication["publication_error"] is None
     assert database.audit_events[0]["action"] == "fix.publish"
     assert len(github.commits) == 1
+
+
+@pytest.mark.parametrize(
+    ("commit_error", "expected_status", "expected_http_status"),
+    [
+        (
+            GitHubAPIError(403, "GitHub token lacks permission to create commits."),
+            "failed",
+            403,
+        ),
+        (
+            GitHubCommitOutcomeUnknown(),
+            "outcome_unknown",
+            502,
+        ),
+    ],
+)
+def test_fix_publication_persists_commit_failures(
+    monkeypatch,
+    commit_error,
+    expected_status,
+    expected_http_status,
+):
+    user = AuthenticatedUser(7, 707, "user", "User", "", "token", "session", "csrf")
+    now = datetime.now(timezone.utc)
+    record = {
+        "fix_proposal_id": 22,
+        "consumed_at": None,
+        "expires_at": (now + timedelta(minutes=5)).isoformat(),
+        "head_sha": "a" * 40,
+        "proposal_head_sha": "a" * 40,
+        "publication_status": "pending",
+        "owner": "acme",
+        "repo": "widgets",
+        "pull_number": 2,
+        "file_path": "src/index.js",
+        "updated_code": "updated",
+    }
+
+    class FakeDatabase:
+        publication = {"status": "pending"}
+
+        def get_fix_approval(self, _approval_id, _user_id):
+            return record
+
+        def start_fix_publication(self, *_args):
+            self.publication = {"status": "publishing"}
+            return True
+
+        def record_audit_event(self, **_values):
+            pass
+
+        def update_fix_publication(self, proposal_id, publication, **_kwargs):
+            assert proposal_id == record["fix_proposal_id"]
+            self.publication.update(publication)
+
+    class FailedCommitGitHub:
+        def get_pull_request(self, *_args):
+            return {"state": "open", "head": {"sha": "a" * 40, "ref": "feature"}}
+
+        def get_pull_files(self, *_args):
+            return [{"filename": "src/index.js"}]
+
+        def create_commit_on_branch(self, *_args):
+            raise commit_error
+
+    database = FakeDatabase()
+    monkeypatch.setattr(main, "ReviewDatabase", lambda: database)
+    monkeypatch.setattr(
+        main,
+        "authorize_repository",
+        lambda *_args, **_kwargs: FailedCommitGitHub(),
+    )
+
+    with pytest.raises(HTTPException) as raised:
+        main.publish_github_fix(
+            GitHubFixPublishInput(approval_id=11, dry_run=False),
+            user,
+        )
+
+    assert raised.value.status_code == expected_http_status
+    assert database.publication["status"] == expected_status
+    assert database.publication["error_message"]
+    if expected_status == "outcome_unknown":
+        assert "unknown" in raised.value.detail
+
+
+def test_unknown_fix_publication_cannot_be_published_again(monkeypatch):
+    user = AuthenticatedUser(7, 707, "user", "User", "", "token", "session", "csrf")
+    record = {
+        "consumed_at": None,
+        "publication_status": "outcome_unknown",
+    }
+
+    class FakeDatabase:
+        def get_fix_approval(self, _approval_id, _user_id):
+            return record
+
+    monkeypatch.setattr(main, "ReviewDatabase", FakeDatabase)
+    with pytest.raises(HTTPException) as denied:
+        main.publish_github_fix(
+            GitHubFixPublishInput(approval_id=11, dry_run=False),
+            user,
+        )
+    assert denied.value.status_code == 409
+    assert "Reconcile" in denied.value.detail
+
+
+def test_reconciliation_updates_exact_proposal_and_is_idempotent(monkeypatch):
+    user = AuthenticatedUser(7, 707, "user", "User", "", "token", "session", "csrf")
+    record = {
+        "fix_proposal_id": 22,
+        "publication_status": "outcome_unknown",
+        "publication_branch": "feature",
+        "owner": "acme",
+        "repo": "widgets",
+        "pull_number": 2,
+        "expected_head_sha": "a" * 40,
+        "file_path": "src/index.js",
+        "updated_code": "updated",
+        "patch": "stored patch",
+        "commit_sha": None,
+        "commit_url": None,
+    }
+    updates = []
+    calls = []
+
+    class FakeDatabase:
+        def get_fix_reconciliation(self, proposal_id, user_id):
+            assert (proposal_id, user_id) == (22, 7)
+            return record
+
+        def update_fix_publication(self, proposal_id, values, **kwargs):
+            updates.append((proposal_id, values, kwargs))
+            record.update(values)
+            record["publication_status"] = values["status"]
+            return True
+
+    class ReadOnlyGitHub:
+        pass
+
+    def reconcile(**kwargs):
+        calls.append(kwargs)
+        return {
+            "status": "found",
+            "commit_sha": "b" * 40,
+            "commit_url": "https://github.com/acme/widgets/commit/confirmed",
+        }
+
+    monkeypatch.setattr(main, "ReviewDatabase", FakeDatabase)
+    monkeypatch.setattr(main, "authorize_repository", lambda *_args, **_kwargs: ReadOnlyGitHub())
+    monkeypatch.setattr(main, "reconcile_fix_publication", reconcile)
+
+    first = main.reconcile_github_fix_publication(22, user)
+    assert first["status"] == "published"
+    assert first["commit_sha"] == "b" * 40
+    assert updates[0][0] == 22
+    assert updates[0][1]["error_message"] is None
+    assert updates[0][2]["expected_status"] == "outcome_unknown"
+
+    second = main.reconcile_github_fix_publication(22, user)
+    assert second["status"] == "published"
+    assert second["commit_url"] == "https://github.com/acme/widgets/commit/confirmed"
+    assert len(calls) == 1
+    assert len(updates) == 1
+
+
+def test_user_cannot_reconcile_another_users_proposal(monkeypatch):
+    user = AuthenticatedUser(8, 808, "other", "Other", "", "token", "session", "csrf")
+
+    class FakeDatabase:
+        def get_fix_reconciliation(self, proposal_id, user_id):
+            assert (proposal_id, user_id) == (22, 8)
+            return None
+
+    monkeypatch.setattr(main, "ReviewDatabase", FakeDatabase)
+    monkeypatch.setattr(
+        main,
+        "authorize_repository",
+        lambda *_args, **_kwargs: pytest.fail("Unauthorized users must not reach GitHub."),
+    )
+    with pytest.raises(HTTPException) as denied:
+        main.reconcile_github_fix_publication(22, user)
+    assert denied.value.status_code == 404
+
+
+@pytest.mark.parametrize(
+    ("branch_changed", "expected_message"),
+    [
+        (False, "No matching commit was found"),
+        (True, "PR branch changed"),
+    ],
+)
+def test_unmatched_reconciliation_preserves_unknown_status(
+    monkeypatch,
+    branch_changed,
+    expected_message,
+):
+    user = AuthenticatedUser(7, 707, "user", "User", "", "token", "session", "csrf")
+    record = {
+        "fix_proposal_id": 22,
+        "publication_status": "outcome_unknown",
+        "publication_branch": "feature",
+        "owner": "acme",
+        "repo": "widgets",
+        "pull_number": 2,
+        "expected_head_sha": "a" * 40,
+        "file_path": "src/index.js",
+        "updated_code": "updated",
+        "patch": "stored patch",
+    }
+    updates = []
+
+    class FakeDatabase:
+        def get_fix_reconciliation(self, *_args):
+            return record
+
+        def update_fix_publication(self, proposal_id, values, **kwargs):
+            updates.append((proposal_id, values, kwargs))
+            return True
+
+    def not_found(**_kwargs):
+        return {
+            "status": "not_found",
+            "branch_changed": branch_changed,
+            "head_sha": "b" * 40 if branch_changed else "a" * 40,
+        }
+
+    monkeypatch.setattr(main, "ReviewDatabase", FakeDatabase)
+    monkeypatch.setattr(main, "authorize_repository", lambda *_args, **_kwargs: object())
+    monkeypatch.setattr(main, "reconcile_fix_publication", not_found)
+
+    result = main.reconcile_github_fix_publication(22, user)
+
+    assert result["status"] == "outcome_unknown"
+    assert result["published"] is False
+    assert expected_message in result["message"]
+    assert updates[0][0] == 22
+    assert updates[0][1]["status"] == "outcome_unknown"
+    assert updates[0][2]["expected_status"] == "outcome_unknown"
+
+
+def test_github_unavailable_during_reconciliation_keeps_outcome_unknown(monkeypatch):
+    user = AuthenticatedUser(7, 707, "user", "User", "", "token", "session", "csrf")
+    record = {
+        "fix_proposal_id": 22,
+        "publication_status": "outcome_unknown",
+        "publication_branch": "feature",
+        "owner": "acme",
+        "repo": "widgets",
+        "pull_number": 2,
+        "expected_head_sha": "a" * 40,
+        "file_path": "src/index.js",
+        "updated_code": "updated",
+        "patch": "stored patch",
+    }
+    updates = []
+
+    class FakeDatabase:
+        def get_fix_reconciliation(self, *_args):
+            return record
+
+        def update_fix_publication(self, proposal_id, values, **kwargs):
+            updates.append((proposal_id, values, kwargs))
+            return True
+
+    def unavailable(**_kwargs):
+        raise GitHubAPIError(502, "internal API detail")
+
+    monkeypatch.setattr(main, "ReviewDatabase", FakeDatabase)
+    monkeypatch.setattr(main, "authorize_repository", lambda *_args, **_kwargs: object())
+    monkeypatch.setattr(main, "reconcile_fix_publication", unavailable)
+
+    with pytest.raises(HTTPException) as failed:
+        main.reconcile_github_fix_publication(22, user)
+
+    assert failed.value.status_code == 502
+    assert "internal API detail" not in failed.value.detail
+    assert updates == [
+        (
+            22,
+            {
+                "status": "outcome_unknown",
+                "error_message": "GitHub could not be reached to verify the commit.",
+            },
+            {"expected_status": "outcome_unknown"},
+        )
+    ]

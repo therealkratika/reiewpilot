@@ -13,6 +13,14 @@ class GitHubAPIError(RuntimeError):
         self.status_code = status_code
 
 
+class GitHubCommitOutcomeUnknown(GitHubAPIError):
+    def __init__(self):
+        super().__init__(
+            502,
+            "The GitHub commit request outcome is unknown due to a network interruption.",
+        )
+
+
 class GitHubClient:
     MAX_READ_ATTEMPTS = 3
     MAX_RETRY_DELAY_SECONDS = 10
@@ -163,6 +171,45 @@ class GitHubClient:
                 return all_reviews
         raise GitHubAPIError(502, "GitHub review response exceeded the pagination limit.")
 
+    def get_branch_commits(self, owner: str, repo: str, branch: str) -> list[dict[str, Any]]:
+        safe_owner = self._identifier(owner, "owner")
+        safe_repo = self._identifier(repo, "repository")
+        commits = []
+        for page in range(1, self.MAX_PAGINATION_PAGES + 1):
+            response = self._get(
+                f"{self.api_url}/repos/{safe_owner}/{safe_repo}/commits",
+                headers=self._headers(),
+                params={"sha": branch, "per_page": 100, "page": page},
+            )
+            if not response.ok:
+                raise GitHubAPIError(
+                    response.status_code,
+                    f"GitHub branch history lookup failed ({response.status_code}).",
+                )
+            data = response.json()
+            if not isinstance(data, list):
+                raise GitHubAPIError(502, "Unexpected GitHub branch history response.")
+            commits.extend(data)
+            if len(data) < 100:
+                return commits
+        raise GitHubAPIError(502, "GitHub branch history exceeded the pagination limit.")
+
+    def get_commit(self, owner: str, repo: str, commit_sha: str) -> dict[str, Any]:
+        response = self._get(
+            f"{self.api_url}/repos/{self._identifier(owner, 'owner')}/"
+            f"{self._identifier(repo, 'repository')}/commits/{quote(commit_sha, safe='')}",
+            headers=self._headers(),
+        )
+        if not response.ok:
+            raise GitHubAPIError(
+                response.status_code,
+                f"GitHub commit lookup failed ({response.status_code}).",
+            )
+        data = response.json()
+        if not isinstance(data, dict):
+            raise GitHubAPIError(502, "Unexpected GitHub commit response.")
+        return data
+
     def get_file_content(self, owner, repo, path, ref):
         safe_owner = self._identifier(owner, "owner")
         safe_repo = self._identifier(repo, "repository")
@@ -234,17 +281,25 @@ class GitHubClient:
                 },
             }
         }
-        response = requests.post(
-            f"{self.api_url}/graphql",
-            headers=self._headers(),
-            json={"query": query, "variables": variables},
-            timeout=self.timeout,
-        )
+        try:
+            response = requests.post(
+                f"{self.api_url}/graphql",
+                headers=self._headers(),
+                json={"query": query, "variables": variables},
+                timeout=self.timeout,
+            )
+        except requests.RequestException as exc:
+            raise GitHubCommitOutcomeUnknown() from exc
         if not response.ok:
+            if response.status_code == 408 or response.status_code >= 500:
+                raise GitHubCommitOutcomeUnknown()
             if response.status_code in (401, 403):
                 raise GitHubAPIError(response.status_code, "GitHub token lacks permission to create commits.")
             raise GitHubAPIError(response.status_code, f"GitHub commit creation failed ({response.status_code}).")
-        data = response.json()
+        try:
+            data = response.json()
+        except ValueError as exc:
+            raise GitHubCommitOutcomeUnknown() from exc
         if data.get("errors"):
             message_text = str(data["errors"][0].get("message", "GitHub commit creation failed."))
             if "expectedHeadOid" in message_text or "head" in message_text.lower():
@@ -253,8 +308,8 @@ class GitHubClient:
                 raise GitHubAPIError(403, "GitHub token lacks permission to create commits.")
             raise GitHubAPIError(502, "GitHub commit creation failed.")
         commit = (data.get("data") or {}).get("createCommitOnBranch", {}).get("commit")
-        if not commit:
-            raise GitHubAPIError(502, "GitHub did not return the created commit.")
+        if not isinstance(commit, dict) or not isinstance(commit.get("oid"), str):
+            raise GitHubCommitOutcomeUnknown()
         return commit
 
     @staticmethod

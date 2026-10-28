@@ -21,8 +21,13 @@ from .auth import (
 )
 from .diff_parser import validate_finding_locations
 from .fixer import make_unified_diff, propose_fix
-from .github_client import GitHubAPIError
-from .github_service import publish_fix, pull_request_snapshot, publish_review
+from .github_client import GitHubAPIError, GitHubCommitOutcomeUnknown
+from .github_service import (
+    publish_fix,
+    pull_request_snapshot,
+    publish_review,
+    reconcile_fix_publication,
+)
 from .job_queue import (
     QueueUnavailableError,
     enqueue_webhook_review,
@@ -655,11 +660,17 @@ def publish_github_fix(
     user: AuthenticatedUser = Depends(get_current_user),
 ):
     database = ReviewDatabase()
+    publication_started = False
     approval = database.get_fix_approval(payload.approval_id, user.id)
     if approval is None:
         raise HTTPException(status_code=404, detail="Fix approval was not found.")
     if approval["consumed_at"] is not None:
         raise HTTPException(status_code=409, detail="Fix approval has already been used.")
+    if approval["publication_status"] == "outcome_unknown":
+        raise HTTPException(
+            status_code=409,
+            detail="This fix has an unknown publication outcome. Reconcile it before any further action.",
+        )
     expires_at = datetime.fromisoformat(approval["expires_at"])
     if expires_at.tzinfo is None:
         expires_at = expires_at.replace(tzinfo=timezone.utc)
@@ -681,8 +692,11 @@ def publish_github_fix(
             approval["pull_number"],
         )
         current_sha = (current_pr.get("head") or {}).get("sha", "")
+        current_branch = (current_pr.get("head") or {}).get("ref", "")
         if current_pr.get("state") != "open" or current_sha != approval["head_sha"]:
             raise HTTPException(status_code=409, detail="The PR changed after this fix was approved.")
+        if not current_branch:
+            raise HTTPException(status_code=409, detail="The PR target branch could not be verified.")
 
         def verify_and_consume_approval(service_sha: str) -> None:
             if service_sha != approval["head_sha"]:
@@ -695,12 +709,19 @@ def publish_github_fix(
             latest_sha = (latest.get("head") or {}).get("sha", "")
             if latest.get("state") != "open" or latest_sha != approval["head_sha"]:
                 raise HTTPException(status_code=409, detail="The PR changed after this fix was approved.")
-            if not database.consume_fix_approval(
+            latest_branch = (latest.get("head") or {}).get("ref", "")
+            if latest_branch != current_branch:
+                raise HTTPException(status_code=409, detail="The PR target branch changed after approval.")
+            if not database.start_fix_publication(
                 payload.approval_id,
                 user.id,
+                approval["fix_proposal_id"],
+                latest_branch,
                 datetime.now(timezone.utc),
             ):
                 raise HTTPException(status_code=409, detail="Fix approval is no longer valid.")
+            nonlocal publication_started
+            publication_started = True
 
         if not payload.dry_run and approval["head_sha"] != current_sha:
             raise HTTPException(status_code=409, detail="The PR changed after this fix was approved.")
@@ -725,11 +746,18 @@ def publish_github_fix(
             dry_run=payload.dry_run,
             client=client,
             before_publish=verify_and_consume_approval if not payload.dry_run else None,
+            expected_branch=current_branch if not payload.dry_run else None,
         )
-        database.update_fix_publication(
-            approval["fix_proposal_id"],
-            result,
-        )
+        if result.get("status") == "published":
+            database.update_fix_publication(
+                approval["fix_proposal_id"],
+                {
+                    **result,
+                    "status": "published",
+                    "error_message": None,
+                },
+                expected_status="publishing",
+            )
         logger.info(
             "Fix publication requested user_id=%s approval_id=%s repository=%s/%s pull=%s status=%s",
             user.id,
@@ -742,6 +770,7 @@ def publish_github_fix(
 
         code = {
             "stale_head_sha": 409,
+            "stale_branch": 409,
             "closed_pr": 409,
             "invalid_file_path": 400,
             "approval_required": 400,
@@ -758,7 +787,31 @@ def publish_github_fix(
             detail=str(exc),
         ) from exc
 
+    except GitHubCommitOutcomeUnknown as exc:
+        if publication_started:
+            database.update_fix_publication(
+                approval["fix_proposal_id"],
+                {
+                    "status": "outcome_unknown",
+                    "error_message": str(exc),
+                },
+                expected_status="publishing",
+            )
+        raise HTTPException(
+            status_code=502,
+            detail="GitHub commit outcome is unknown. Check the pull request before taking further action.",
+        ) from exc
+
     except GitHubAPIError as exc:
+        if publication_started:
+            database.update_fix_publication(
+                approval["fix_proposal_id"],
+                {
+                    "status": "failed",
+                    "error_message": str(exc),
+                },
+                expected_status="publishing",
+            )
         status = (
             exc.status_code
             if exc.status_code in (
@@ -776,12 +829,192 @@ def publish_github_fix(
         raise
 
     except Exception as exc:
+        if publication_started:
+            database.update_fix_publication(
+                approval["fix_proposal_id"],
+                {
+                    "status": "outcome_unknown",
+                    "error_message": "GitHub commit outcome is unknown due to an unexpected interruption.",
+                },
+                expected_status="publishing",
+            )
         logger.exception("GitHub fix publish failed")
 
         raise HTTPException(
             status_code=502,
             detail="GitHub fix publish failed. Check server logs.",
         ) from exc
+
+
+@app.post("/v1/github/fixes/{fix_proposal_id}/reconcile")
+def reconcile_github_fix_publication(
+    fix_proposal_id: int,
+    user: AuthenticatedUser = Depends(get_current_user),
+):
+    database = ReviewDatabase()
+    publication = database.get_fix_reconciliation(fix_proposal_id, user.id)
+    if publication is None:
+        raise HTTPException(status_code=404, detail="Fix publication was not found.")
+
+    try:
+        client = authorize_repository(user, publication["owner"], publication["repo"])
+    except HTTPException as exc:
+        if exc.status_code in (502, 503) and publication["publication_status"] == "outcome_unknown":
+            database.update_fix_publication(
+                fix_proposal_id,
+                {
+                    "status": "outcome_unknown",
+                    "error_message": "GitHub could not be reached to verify the commit.",
+                },
+                expected_status="outcome_unknown",
+            )
+        raise
+    except Exception as exc:
+        logger.exception(
+            "Fix publication reconciliation authorization failed proposal_id=%s user_id=%s",
+            fix_proposal_id,
+            user.id,
+        )
+        if publication["publication_status"] == "outcome_unknown":
+            database.update_fix_publication(
+                fix_proposal_id,
+                {
+                    "status": "outcome_unknown",
+                    "error_message": "GitHub could not be reached to verify the commit.",
+                },
+                expected_status="outcome_unknown",
+            )
+        raise HTTPException(
+            status_code=502,
+            detail="GitHub could not be reached to verify the commit. The outcome remains unknown.",
+        ) from exc
+    if publication["publication_status"] == "published":
+        return {
+            "status": "published",
+            "published": True,
+            "commit_sha": publication["commit_sha"],
+            "commit_url": publication["commit_url"],
+            "reconciled": True,
+        }
+    if publication["publication_status"] != "outcome_unknown":
+        raise HTTPException(
+            status_code=409,
+            detail="Only publications with an unknown outcome can be reconciled.",
+        )
+
+    def preserve_unknown(message: str) -> dict[str, Any]:
+        updated = database.update_fix_publication(
+            fix_proposal_id,
+            {
+                "status": "outcome_unknown",
+                "error_message": message,
+            },
+            expected_status="outcome_unknown",
+        )
+        if not updated:
+            latest = database.get_fix_reconciliation(fix_proposal_id, user.id)
+            if latest and latest["publication_status"] == "published":
+                return {
+                    "status": "published",
+                    "published": True,
+                    "commit_sha": latest["commit_sha"],
+                    "commit_url": latest["commit_url"],
+                    "reconciled": True,
+                }
+        return {
+            "status": "outcome_unknown",
+            "published": False,
+            "reconciled": False,
+            "message": message,
+        }
+
+    if not publication["publication_branch"]:
+        return preserve_unknown(
+            "The original publication branch is unavailable; the result remains unknown."
+        )
+
+    try:
+        result = reconcile_fix_publication(
+            owner=publication["owner"],
+            repo=publication["repo"],
+            pull_number=publication["pull_number"],
+            expected_head_sha=publication["expected_head_sha"],
+            expected_branch=publication["publication_branch"],
+            file_path=publication["file_path"],
+            updated_code=publication["updated_code"],
+            proposal_patch=publication["patch"],
+            client=client,
+        )
+    except GitHubAPIError as exc:
+        logger.warning(
+            "Fix publication reconciliation unavailable proposal_id=%s user_id=%s status=%s",
+            fix_proposal_id,
+            user.id,
+            exc.status_code,
+        )
+        preserve_unknown("GitHub could not be reached to verify the commit.")
+        raise HTTPException(
+            status_code=502,
+            detail="GitHub could not be reached to verify the commit. The outcome remains unknown.",
+        ) from exc
+    except Exception as exc:
+        logger.exception(
+            "Fix publication reconciliation failed proposal_id=%s user_id=%s",
+            fix_proposal_id,
+            user.id,
+        )
+        preserve_unknown("GitHub could not be reached to verify the commit.")
+        raise HTTPException(
+            status_code=502,
+            detail="GitHub could not be reached to verify the commit. The outcome remains unknown.",
+        ) from exc
+
+    if result["status"] == "found":
+        updated = database.update_fix_publication(
+            fix_proposal_id,
+            {
+                "status": "published",
+                "commit_sha": result["commit_sha"],
+                "commit_url": result["commit_url"],
+                "error_message": None,
+            },
+            expected_status="outcome_unknown",
+        )
+        if updated:
+            return {
+                "status": "published",
+                "published": True,
+                "commit_sha": result["commit_sha"],
+                "commit_url": result["commit_url"],
+                "reconciled": True,
+            }
+        latest = database.get_fix_reconciliation(fix_proposal_id, user.id)
+        if latest and latest["publication_status"] == "published":
+            return {
+                "status": "published",
+                "published": True,
+                "commit_sha": latest["commit_sha"],
+                "commit_url": latest["commit_url"],
+                "reconciled": True,
+            }
+        return {
+            "status": "outcome_unknown",
+            "published": False,
+            "reconciled": False,
+            "message": "The publication status changed during reconciliation.",
+        }
+
+    if result["status"] == "not_found" and result["branch_changed"]:
+        return preserve_unknown(
+            "The PR branch changed and the intended commit could not be identified; the outcome remains unknown."
+        )
+    if result["status"] == "proposal_mismatch":
+        return preserve_unknown(
+            "The stored proposal could not be verified against its original PR head; the outcome remains unknown."
+        )
+    return preserve_unknown(
+        "No matching commit was found; the publication outcome remains unknown."
+    )
 
 
 @app.post("/v1/github/fixes/{fix_proposal_id}/approve")

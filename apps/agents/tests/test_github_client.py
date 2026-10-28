@@ -1,7 +1,8 @@
 from unittest.mock import Mock
 
 import pytest
-from app.github_client import GitHubAPIError, GitHubClient
+import requests
+from app.github_client import GitHubAPIError, GitHubClient, GitHubCommitOutcomeUnknown
 
 
 def test_missing_token_is_reported():
@@ -114,3 +115,49 @@ def test_pull_lookup_surfaces_github_api_errors(monkeypatch, status_code):
         client.get_pull_request("acme", "widgets", 7)
 
     assert raised.value.status_code == status_code
+
+
+def test_branch_commit_listing_and_commit_lookup_use_exact_repo_and_branch(monkeypatch):
+    client = GitHubClient(token="test-token")
+    branch_response = Mock()
+    branch_response.ok = True
+    branch_response.json.return_value = [{"sha": "commit-sha", "parents": []}]
+    commit_response = Mock()
+    commit_response.ok = True
+    commit_response.json.return_value = {"sha": "commit-sha"}
+    calls = []
+
+    def fake_get(url, **kwargs):
+        calls.append((url, kwargs.get("params")))
+        return branch_response if url.endswith("/commits") else commit_response
+
+    monkeypatch.setattr("app.github_client.requests.get", fake_get)
+
+    commits = client.get_branch_commits("acme", "widgets", "feature/name")
+    commit = client.get_commit("acme", "widgets", "commit-sha")
+
+    assert commits[0]["sha"] == "commit-sha"
+    assert commit["sha"] == "commit-sha"
+    assert calls[0][0].endswith("/repos/acme/widgets/commits")
+    assert calls[0][1] == {"sha": "feature/name", "per_page": 100, "page": 1}
+    assert calls[1][0].endswith("/repos/acme/widgets/commits/commit-sha")
+
+
+def test_commit_request_timeout_is_classified_as_unknown(monkeypatch):
+    client = GitHubClient(token="test-token")
+
+    def timeout(*_args, **_kwargs):
+        raise requests.Timeout("request timed out")
+
+    monkeypatch.setattr("app.github_client.requests.post", timeout)
+
+    with pytest.raises(GitHubCommitOutcomeUnknown):
+        client.create_commit_on_branch(
+            "acme",
+            "widgets",
+            "feature",
+            "a" * 40,
+            "src/index.js",
+            "updated",
+            "Apply fix",
+        )

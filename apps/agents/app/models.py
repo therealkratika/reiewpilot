@@ -163,6 +163,7 @@ class FixProposal(Base):
     __table_args__ = (
         UniqueConstraint("review_id", "file_path", name="uq_fix_proposal_review_file"),
         Index("ix_fix_proposals_review", "review_id"),
+        Index("ix_fix_proposals_publication_status", "publication_status"),
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
@@ -177,8 +178,13 @@ class FixProposal(Base):
     assumptions: Mapped[str] = mapped_column(Text, nullable=False)
     structural_validation: Mapped[str] = mapped_column(Text, nullable=False)
     publication_status: Mapped[str] = mapped_column(
-        String(50), nullable=False, default="not_attempted"
+        String(50), nullable=False, default="pending"
     )
+    publication_attempted_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True)
+    )
+    publication_branch: Mapped[str | None] = mapped_column(String(255))
+    publication_error: Mapped[str | None] = mapped_column(Text)
     commit_sha: Mapped[str | None] = mapped_column(String(64))
     commit_url: Mapped[str | None] = mapped_column(String(1000))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)

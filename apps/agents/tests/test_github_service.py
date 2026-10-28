@@ -1,7 +1,13 @@
 import pytest
 
+from app.fixer import make_unified_diff
 from app.github_client import GitHubAPIError
-from app.github_service import _review_idempotency_marker, publish_fix, publish_review
+from app.github_service import (
+    _review_idempotency_marker,
+    publish_fix,
+    publish_review,
+    reconcile_fix_publication,
+)
 from app.schemas import GitHubPublishInput
 
 
@@ -329,3 +335,125 @@ def test_fix_publish_reports_missing_write_permission():
 
     with pytest.raises(GitHubAPIError, match="lacks permission"):
         publish_test_fix(fix_payload(), ForbiddenClient(), before_publish=lambda _sha: None)
+
+
+class FakeReconciliationGitHub:
+    def __init__(self, *, current_sha="abcdef1234567", branch="feature", commits=None):
+        self.current_sha = current_sha
+        self.branch = branch
+        self.commits = commits or []
+        self.original = "const value = old();\n"
+        self.updated = "const value = fixed();\n"
+        self.commit_sha = "fedcba9876543"
+        self.commit_details = {
+            "parents": [{"sha": "abcdef1234567"}],
+            "commit": {"message": "Apply ReviewPilot fix: src/example.js"},
+            "files": [{"filename": "src/example.js", "patch": "@@ -1 +1 @@\n"}],
+            "html_url": "https://example.invalid/commit/fedcba9876543",
+        }
+        self.file_refs = []
+
+    def get_pull_request(self, owner, repo, number):
+        assert (owner, repo, number) == ("acme", "widgets", 7)
+        return {
+            "head": {
+                "sha": self.current_sha,
+                "ref": self.branch,
+            }
+        }
+
+    def get_file_content(self, owner, repo, path, ref):
+        assert (owner, repo, path) == ("acme", "widgets", "src/example.js")
+        self.file_refs.append(ref)
+        return self.original if ref == "abcdef1234567" else self.updated
+
+    def get_branch_commits(self, owner, repo, branch):
+        assert (owner, repo, branch) == ("acme", "widgets", "feature")
+        return self.commits
+
+    def get_commit(self, owner, repo, commit_sha):
+        assert (owner, repo, commit_sha) == ("acme", "widgets", self.commit_sha)
+        return {
+            "sha": self.commit_sha,
+            **self.commit_details,
+        }
+
+
+def reconciliation_args(client):
+    return {
+        "owner": "acme",
+        "repo": "widgets",
+        "pull_number": 7,
+        "expected_head_sha": "abcdef1234567",
+        "expected_branch": "feature",
+        "file_path": "src/example.js",
+        "updated_code": client.updated,
+        "proposal_patch": make_unified_diff(
+            "src/example.js",
+            client.original,
+            client.updated,
+        ),
+        "client": client,
+    }
+
+
+def test_reconcile_finds_commit_created_before_timeout():
+    client = FakeReconciliationGitHub(
+        current_sha="fedcba9876543",
+        commits=[
+            {
+                "sha": "fedcba9876543",
+                "parents": [{"sha": "abcdef1234567"}],
+                "html_url": "https://example.invalid/commit/fedcba9876543",
+            }
+        ],
+    )
+
+    result = reconcile_fix_publication(**reconciliation_args(client))
+
+    assert result == {
+        "status": "found",
+        "head_sha": "fedcba9876543",
+        "commit_sha": "fedcba9876543",
+        "commit_url": "https://example.invalid/commit/fedcba9876543",
+    }
+    assert client.file_refs == ["abcdef1234567", "fedcba9876543"]
+
+
+def test_reconcile_commit_absent_and_head_unchanged():
+    client = FakeReconciliationGitHub()
+
+    result = reconcile_fix_publication(**reconciliation_args(client))
+
+    assert result["status"] == "not_found"
+    assert result["branch_changed"] is False
+    assert client.file_refs == ["abcdef1234567"]
+
+
+def test_reconcile_commit_absent_after_head_changed():
+    client = FakeReconciliationGitHub(current_sha="newer-head")
+
+    result = reconcile_fix_publication(**reconciliation_args(client))
+
+    assert result["status"] == "not_found"
+    assert result["branch_changed"] is True
+
+
+def test_reconcile_does_not_search_a_different_pr_branch():
+    client = FakeReconciliationGitHub(branch="renamed-feature")
+
+    result = reconcile_fix_publication(**reconciliation_args(client))
+
+    assert result["status"] == "not_found"
+    assert result["branch_changed"] is True
+    assert client.file_refs == []
+
+
+def test_reconcile_commit_search_never_creates_a_commit():
+    class UnavailableHistory(FakeReconciliationGitHub):
+        def get_branch_commits(self, *_args):
+            raise GitHubAPIError(502, "history unavailable")
+
+    client = UnavailableHistory()
+    with pytest.raises(GitHubAPIError, match="history unavailable"):
+        reconcile_fix_publication(**reconciliation_args(client))

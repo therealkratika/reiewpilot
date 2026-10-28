@@ -32,6 +32,10 @@ _MIGRATION_LOCK = threading.Lock()
 _MIGRATED_URLS: set[str] = set()
 
 
+class _PublicationStartRejected(Exception):
+    pass
+
+
 def database_url(path: str | Path | None = None) -> str:
     if path is not None:
         return f"sqlite:///{Path(path).resolve()}"
@@ -284,6 +288,7 @@ class ReviewDatabase:
                 Repository.name.label("repo"),
                 FixProposal.file_path,
                 FixProposal.updated_code,
+                FixProposal.publication_status,
                 ReviewHistory.head_sha.label("proposal_head_sha"),
             )
             .join(Repository, Repository.id == FixApproval.repository_id)
@@ -348,6 +353,100 @@ class ReviewDatabase:
                 .values(consumed_at=now)
             )
             return result.rowcount == 1
+
+    def start_fix_publication(
+        self,
+        approval_id: int,
+        user_id: int,
+        fix_proposal_id: int,
+        branch: str,
+        now: datetime,
+    ) -> bool:
+        self.initialize()
+        try:
+            with Session(self.engine) as session, session.begin():
+                proposal_result = session.execute(
+                    FixProposal.__table__.update()
+                    .where(
+                        FixProposal.id == fix_proposal_id,
+                        FixProposal.publication_status.in_(("pending", "failed")),
+                    )
+                    .values(
+                        publication_status="publishing",
+                        publication_attempted_at=now,
+                        publication_branch=branch,
+                        publication_error=None,
+                        commit_sha=None,
+                        commit_url=None,
+                        updated_at=now,
+                    )
+                )
+                if proposal_result.rowcount != 1:
+                    return False
+                approval_result = session.execute(
+                    FixApproval.__table__.update()
+                    .where(
+                        FixApproval.id == approval_id,
+                        FixApproval.user_id == user_id,
+                        FixApproval.fix_proposal_id == fix_proposal_id,
+                        FixApproval.expires_at > now,
+                        FixApproval.consumed_at.is_(None),
+                    )
+                    .values(consumed_at=now)
+                )
+                if approval_result.rowcount != 1:
+                    raise _PublicationStartRejected
+            return True
+        except _PublicationStartRejected:
+            return False
+
+    def get_fix_reconciliation(
+        self,
+        fix_proposal_id: int,
+        user_id: int,
+    ) -> dict[str, Any] | None:
+        self.initialize()
+        statement = (
+            select(
+                FixProposal.id.label("fix_proposal_id"),
+                FixProposal.publication_status,
+                FixProposal.publication_branch,
+                FixProposal.publication_error,
+                FixProposal.commit_sha,
+                FixProposal.commit_url,
+                FixProposal.file_path,
+                FixProposal.updated_code,
+                FixProposal.patch,
+                ReviewHistory.head_sha.label("proposal_head_sha"),
+                FixApproval.head_sha.label("expected_head_sha"),
+                FixApproval.consumed_at,
+                PullRequest.number.label("pull_number"),
+                Repository.owner,
+                Repository.name.label("repo"),
+            )
+            .join(FixApproval, FixApproval.fix_proposal_id == FixProposal.id)
+            .join(ReviewHistory, ReviewHistory.id == FixProposal.review_id)
+            .join(PullRequest, PullRequest.id == ReviewHistory.pull_request_id)
+            .join(Repository, Repository.id == PullRequest.repository_id)
+            .where(
+                FixProposal.id == fix_proposal_id,
+                FixApproval.user_id == user_id,
+                FixApproval.consumed_at.is_not(None),
+                FixApproval.head_sha == ReviewHistory.head_sha,
+                FixApproval.repository_id == PullRequest.repository_id,
+                FixApproval.pull_number == PullRequest.number,
+            )
+            .order_by(FixApproval.consumed_at.desc())
+            .limit(1)
+        )
+        with Session(self.engine) as session:
+            row = session.execute(statement).mappings().first()
+        if row is None:
+            return None
+        return {
+            key: value.isoformat() if isinstance(value, datetime) else value
+            for key, value in row.items()
+        }
 
     def register_webhook_job(self, job_id: str, event: dict[str, Any]) -> None:
         self.initialize()
@@ -537,7 +636,7 @@ class ReviewDatabase:
                         structural_validation=json.dumps(
                             fix.get("structural_validation", {})
                         ),
-                        publication_status="not_attempted",
+                        publication_status="pending",
                         created_at=now,
                         updated_at=now,
                     )
@@ -626,15 +725,30 @@ class ReviewDatabase:
         self,
         fix_proposal_id: int,
         publication: dict[str, Any],
-    ) -> None:
+        *,
+        expected_status: str | None = None,
+    ) -> bool:
         self.initialize()
         with Session(self.engine) as session, session.begin():
-            proposal = session.get(FixProposal, fix_proposal_id)
-            if proposal is not None:
-                proposal.publication_status = publication.get("status", "unknown")
-                proposal.commit_sha = publication.get("commit_sha")
-                proposal.commit_url = publication.get("commit_url")
-                proposal.updated_at = datetime.now(timezone.utc)
+            values: dict[str, Any] = {
+                "publication_status": publication.get("status", "unknown"),
+                "updated_at": datetime.now(timezone.utc),
+            }
+            if "commit_sha" in publication:
+                values["commit_sha"] = publication["commit_sha"]
+            if "commit_url" in publication:
+                values["commit_url"] = publication["commit_url"]
+            if "error_message" in publication:
+                values["publication_error"] = publication["error_message"]
+            statement = FixProposal.__table__.update().where(
+                FixProposal.id == fix_proposal_id
+            )
+            if expected_status is not None:
+                statement = statement.where(
+                    FixProposal.publication_status == expected_status
+                )
+            result = session.execute(statement.values(**values))
+            return result.rowcount == 1
 
     @staticmethod
     def _upsert_repository(

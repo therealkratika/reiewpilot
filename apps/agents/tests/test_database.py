@@ -80,6 +80,11 @@ def test_migrations_and_persistent_review_records(tmp_path):
     database.update_job(job_id, "started", increment_attempts=True)
     review_id = database.save_review_result(event, _result(), job_id=job_id)
     proposal_id = database.get_fix_proposal_id(review_id)
+    with Session(database.engine) as session:
+        initial_proposal = session.get(FixProposal, proposal_id)
+    assert initial_proposal.publication_status == "pending"
+    assert initial_proposal.publication_attempted_at is None
+    assert initial_proposal.publication_error is None
     database.update_review_publication(
         "acme",
         "widgets",
@@ -181,8 +186,27 @@ def test_fix_publication_updates_proposal_referenced_by_approval_when_matches_ex
     approval = database.get_fix_approval(approval_id, user_id)
     assert approval["fix_proposal_id"] == first_proposal_id
 
+    started_at = now + timedelta(seconds=1)
+    assert database.start_fix_publication(
+        approval_id,
+        user_id,
+        first_proposal_id,
+        "feature",
+        started_at,
+    )
+    with Session(database.engine) as session:
+        publishing = session.get(FixProposal, first_proposal_id)
+        matching_other = session.get(FixProposal, second_proposal_id)
+        consumed_approval = session.get(FixApproval, approval_id)
+    assert publishing.publication_status == "publishing"
+    assert publishing.publication_branch == "feature"
+    assert publishing.publication_attempted_at.replace(tzinfo=timezone.utc) == started_at
+    assert publishing.publication_error is None
+    assert consumed_approval.consumed_at.replace(tzinfo=timezone.utc) == started_at
+    assert matching_other.publication_status == "pending"
+
     database.update_fix_publication(
-        approval["fix_proposal_id"],
+        first_proposal_id,
         {
             "status": "published",
             "commit_sha": "b" * 40,
@@ -194,8 +218,10 @@ def test_fix_publication_updates_proposal_referenced_by_approval_when_matches_ex
         intended = session.get(FixProposal, first_proposal_id)
         matching_other = session.get(FixProposal, second_proposal_id)
     assert intended.publication_status == "published"
+    assert intended.publication_attempted_at.replace(tzinfo=timezone.utc) == started_at
+    assert intended.publication_error is None
     assert intended.commit_sha == "b" * 40
-    assert matching_other.publication_status == "not_attempted"
+    assert matching_other.publication_status == "pending"
     assert matching_other.commit_sha is None
 
 
@@ -215,9 +241,102 @@ def test_fix_publication_missing_proposal_does_not_update_matching_proposal(tmp_
 
     with Session(database.engine) as session:
         proposal = session.get(FixProposal, proposal_id)
-    assert proposal.publication_status == "not_attempted"
+    assert proposal.publication_status == "pending"
     assert proposal.commit_sha is None
     assert proposal.commit_url is None
+
+
+def test_fix_publication_failure_status_and_error_persist(tmp_path):
+    database_path = tmp_path / "failure-status.sqlite3"
+    database = ReviewDatabase(database_path)
+    persisted_values = (
+        ("failed", "GitHub token lacks permission to create commits."),
+        ("outcome_unknown", "The GitHub commit request outcome is unknown."),
+    )
+
+    for index, (status, error_message) in enumerate(persisted_values, start=1):
+        event = _event()
+        event["head_sha"] = f"{index:040x}"
+        review_id = database.save_review_result(event, _result())
+        proposal_id = database.get_fix_proposal_id(review_id)
+        database.update_fix_publication(
+            proposal_id,
+            {"status": status, "error_message": error_message},
+        )
+
+        with Session(ReviewDatabase(database_path).engine) as session:
+            proposal = session.get(FixProposal, proposal_id)
+        assert proposal.publication_status == status
+        assert proposal.publication_error == error_message
+        assert proposal.updated_at is not None
+
+
+def test_fix_reconciliation_is_scoped_to_consumed_user_approval(tmp_path):
+    database = ReviewDatabase(tmp_path / "reconciliation-scope.sqlite3")
+    now = datetime.now(timezone.utc)
+    user_one = database.upsert_github_user(
+        {"id": 505, "login": "one-reconcile", "name": "One", "avatar_url": ""},
+        now,
+    )
+    user_two = database.upsert_github_user(
+        {"id": 606, "login": "two-reconcile", "name": "Two", "avatar_url": ""},
+        now,
+    )
+    review_id = database.save_review_result(_event(), _result(), user_id=user_one)
+    proposal_id = database.get_fix_proposal_id(review_id)
+    proposal = database.get_fix_proposal(proposal_id)
+    approval_id = database.create_fix_approval(
+        fix_proposal_id=proposal_id,
+        user_id=user_one,
+        repository_id=proposal["repository_id"],
+        pull_number=proposal["pull_number"],
+        head_sha=proposal["head_sha"],
+        approved_at=now,
+        expires_at=now + timedelta(minutes=15),
+    )
+    assert database.start_fix_publication(
+        approval_id,
+        user_one,
+        proposal_id,
+        "feature",
+        now + timedelta(seconds=1),
+    )
+    database.update_fix_publication(
+        proposal_id,
+        {
+            "status": "outcome_unknown",
+            "error_message": "Unknown after timeout.",
+        },
+        expected_status="publishing",
+    )
+
+    reconciliation = database.get_fix_reconciliation(proposal_id, user_one)
+    assert reconciliation["fix_proposal_id"] == proposal_id
+    assert reconciliation["publication_branch"] == "feature"
+    assert reconciliation["expected_head_sha"] == _event()["head_sha"]
+    assert database.get_fix_reconciliation(proposal_id, user_two) is None
+
+    retry_approval_id = database.create_fix_approval(
+        fix_proposal_id=proposal_id,
+        user_id=user_one,
+        repository_id=proposal["repository_id"],
+        pull_number=proposal["pull_number"],
+        head_sha=proposal["head_sha"],
+        approved_at=now,
+        expires_at=now + timedelta(minutes=15),
+    )
+    assert not database.start_fix_publication(
+        retry_approval_id,
+        user_one,
+        proposal_id,
+        "feature",
+        now + timedelta(seconds=2),
+    )
+    with Session(database.engine) as session:
+        retry_approval = session.get(FixApproval, retry_approval_id)
+        persisted_proposal = session.get(FixProposal, proposal_id)
+    assert retry_approval.consumed_at is None
+    assert persisted_proposal.publication_status == "outcome_unknown"
 
 
 def test_logout_revokes_session_and_persists_audit_record(tmp_path):

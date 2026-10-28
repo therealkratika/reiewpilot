@@ -2,6 +2,7 @@ import hashlib
 import json
 from typing import Any, Callable
 from .diff_parser import added_lines_by_file
+from .fixer import make_unified_diff
 from .github_client import GitHubAPIError, GitHubClient
 from .schemas import GitHubPublishInput
 
@@ -161,6 +162,7 @@ def publish_fix(
     dry_run: bool = True,
     client=None,
     before_publish: Callable[[str], None] | None = None,
+    expected_branch: str | None = None,
 ) -> dict[str, Any]:
     client = client or GitHubClient()
     path = file_path.removeprefix("a/").removeprefix("b/")
@@ -170,6 +172,12 @@ def publish_fix(
         return {"status": "closed_pr", "published": False, "message": "Only open pull requests can receive fix commits."}
     current_sha = (pr.get("head") or {}).get("sha", "")
     branch = (pr.get("head") or {}).get("ref", "")
+    if expected_branch is not None and branch != expected_branch:
+        return {
+            "status": "stale_branch",
+            "published": False,
+            "message": "The PR branch changed before the fix could be published.",
+        }
     if current_sha != expected_head_sha:
         return {"status": "stale_head_sha", "published": False,
                 "message": "The PR changed since the fix was proposed. Generate a new proposal.",
@@ -201,3 +209,91 @@ def publish_fix(
         raise
     return {"status": "published", "published": True, "file_path": path,
             "head_sha": current_sha, "commit_sha": commit.get("oid"), "commit_url": commit.get("url")}
+
+
+def reconcile_fix_publication(
+    *,
+    owner: str,
+    repo: str,
+    pull_number: int,
+    expected_head_sha: str,
+    expected_branch: str,
+    file_path: str,
+    updated_code: str,
+    proposal_patch: str,
+    client=None,
+) -> dict[str, Any]:
+    client = client or GitHubClient()
+    path = file_path.removeprefix("a/").removeprefix("b/")
+    GitHubClient._validate_file_path(path)
+
+    pull_request = client.get_pull_request(owner, repo, pull_number)
+    head = pull_request.get("head") or {}
+    current_sha = head.get("sha", "")
+    if head.get("ref") != expected_branch:
+        return {
+            "status": "not_found",
+            "branch_changed": True,
+            "head_sha": current_sha,
+        }
+
+    original_code = client.get_file_content(owner, repo, path, expected_head_sha)
+    expected_patch = make_unified_diff(path, original_code, updated_code)
+    if not expected_patch or expected_patch != proposal_patch:
+        return {
+            "status": "proposal_mismatch",
+            "branch_changed": current_sha != expected_head_sha,
+            "head_sha": current_sha,
+        }
+
+    for branch_commit in client.get_branch_commits(owner, repo, expected_branch):
+        if not isinstance(branch_commit, dict):
+            continue
+        parents = branch_commit.get("parents")
+        if not isinstance(parents, list) or not any(
+            parent.get("sha") == expected_head_sha
+            for parent in parents
+            if isinstance(parent, dict)
+        ):
+            continue
+        commit_sha = branch_commit.get("sha")
+        if not isinstance(commit_sha, str) or not commit_sha:
+            continue
+
+        commit = client.get_commit(owner, repo, commit_sha)
+        commit_parents = commit.get("parents")
+        if (
+            not isinstance(commit_parents, list)
+            or len(commit_parents) != 1
+            or not isinstance(commit_parents[0], dict)
+            or commit_parents[0].get("sha") != expected_head_sha
+        ):
+            continue
+        if commit.get("sha") != commit_sha:
+            continue
+        metadata = commit.get("commit")
+        commit_message = metadata.get("message") if isinstance(metadata, dict) else ""
+        message = (commit_message or "").splitlines()
+        if not message or message[0] != f"Apply ReviewPilot fix: {path}":
+            continue
+        changed_files = commit.get("files")
+        if not isinstance(changed_files, list) or not any(
+            isinstance(item, dict) and item.get("filename") == path
+            for item in changed_files
+        ):
+            continue
+        resulting_code = client.get_file_content(owner, repo, path, commit_sha)
+        if resulting_code != updated_code:
+            continue
+        return {
+            "status": "found",
+            "head_sha": current_sha,
+            "commit_sha": commit_sha,
+            "commit_url": commit.get("html_url") or branch_commit.get("html_url"),
+        }
+
+    return {
+        "status": "not_found",
+        "branch_changed": current_sha != expected_head_sha,
+        "head_sha": current_sha,
+    }
