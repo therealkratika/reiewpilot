@@ -317,7 +317,6 @@ def test_fix_reconciliation_is_scoped_to_consumed_user_approval(tmp_path):
     assert reconciliation["publication_branch"] == "feature"
     assert reconciliation["expected_head_sha"] == _event()["head_sha"]
     assert database.get_fix_reconciliation(proposal_id, user_two) is None
-
     retry_approval_id = database.create_fix_approval(
         fix_proposal_id=proposal_id,
         user_id=user_one,
@@ -339,6 +338,69 @@ def test_fix_reconciliation_is_scoped_to_consumed_user_approval(tmp_path):
         persisted_proposal = session.get(FixProposal, proposal_id)
     assert retry_approval.consumed_at is None
     assert persisted_proposal.publication_status == "outcome_unknown"
+
+
+def test_fix_publication_status_is_user_scoped_and_reports_retry_eligibility(tmp_path):
+    database = ReviewDatabase(tmp_path / "fix-publication-status.sqlite3")
+    now = datetime.now(timezone.utc)
+    user_one = database.upsert_github_user(
+        {"id": 505, "login": "status-owner", "name": "Status Owner", "avatar_url": ""},
+        now,
+    )
+    user_two = database.upsert_github_user(
+        {"id": 606, "login": "status-other", "name": "Status Other", "avatar_url": ""},
+        now,
+    )
+    review_id = database.save_review_result(_event(), _result(), user_id=user_one)
+    proposal_id = database.get_fix_proposal_id(review_id)
+    proposal = database.get_fix_proposal(proposal_id)
+
+    pending = database.get_user_fix_publication_status(proposal_id, user_one)
+    assert pending["publication_status"] == "pending"
+    assert pending["retry_eligible"] is False
+    assert database.get_user_fix_publication_status(proposal_id, user_two) is None
+
+    approval_id = database.create_fix_approval(
+        fix_proposal_id=proposal_id,
+        user_id=user_one,
+        repository_id=proposal["repository_id"],
+        pull_number=proposal["pull_number"],
+        head_sha=proposal["head_sha"],
+        approved_at=now,
+        expires_at=now + timedelta(minutes=15),
+    )
+    assert database.start_fix_publication(
+        approval_id,
+        user_one,
+        proposal_id,
+        "feature",
+        now + timedelta(seconds=1),
+    )
+    database.update_fix_publication(
+        proposal_id,
+        {"status": "failed", "error_message": "Private provider detail"},
+        expected_status="publishing",
+    )
+
+    failed = database.get_user_fix_publication_status(proposal_id, user_one)
+    assert failed["publication_status"] == "failed"
+    assert failed["retry_eligible"] is True
+    assert "publication_error" not in failed
+    assert "Private provider detail" not in str(failed)
+
+    other_approval_id = database.create_fix_approval(
+        fix_proposal_id=proposal_id,
+        user_id=user_two,
+        repository_id=proposal["repository_id"],
+        pull_number=proposal["pull_number"],
+        head_sha=proposal["head_sha"],
+        approved_at=now,
+        expires_at=now + timedelta(minutes=15),
+    )
+    assert other_approval_id
+    other_user_status = database.get_user_fix_publication_status(proposal_id, user_two)
+    assert other_user_status["publication_status"] == "failed"
+    assert other_user_status["retry_eligible"] is False
 
 
 def test_fix_retry_start_is_atomic_and_requires_owned_consumed_approval(tmp_path):

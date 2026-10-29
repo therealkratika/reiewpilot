@@ -7,7 +7,14 @@ from typing import Any
 
 from alembic import command
 from alembic.config import Config
-from sqlalchemy import Engine, create_engine, delete, event as sqlalchemy_event, select
+from sqlalchemy import (
+    Engine,
+    create_engine,
+    delete,
+    event as sqlalchemy_event,
+    or_,
+    select,
+)
 from sqlalchemy.dialects.postgresql import insert as postgresql_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.orm import Session
@@ -334,6 +341,64 @@ class ReviewDatabase:
         with Session(self.engine) as session:
             row = session.execute(statement).mappings().first()
         return dict(row) if row is not None else None
+
+    def get_user_fix_publication_status(
+        self,
+        proposal_id: int,
+        user_id: int,
+    ) -> dict[str, Any] | None:
+        self.initialize()
+        owned_consumed_approval = (
+            select(FixApproval.id)
+            .where(
+                FixApproval.fix_proposal_id == FixProposal.id,
+                FixApproval.user_id == user_id,
+                FixApproval.consumed_at.is_not(None),
+                FixApproval.head_sha == ReviewHistory.head_sha,
+                FixApproval.repository_id == PullRequest.repository_id,
+                FixApproval.pull_number == PullRequest.number,
+            )
+            .exists()
+        )
+        owned_approval = (
+            select(FixApproval.id)
+            .where(
+                FixApproval.fix_proposal_id == FixProposal.id,
+                FixApproval.user_id == user_id,
+            )
+            .exists()
+        )
+        statement = (
+            select(
+                FixProposal.id.label("fix_proposal_id"),
+                FixProposal.publication_status,
+                FixProposal.publication_branch,
+                FixProposal.commit_sha,
+                FixProposal.commit_url,
+                FixProposal.updated_at,
+                owned_consumed_approval.label("has_owned_consumed_approval"),
+            )
+            .join(ReviewHistory, ReviewHistory.id == FixProposal.review_id)
+            .join(PullRequest, PullRequest.id == ReviewHistory.pull_request_id)
+            .where(
+                FixProposal.id == proposal_id,
+                or_(ReviewHistory.user_id == user_id, owned_approval),
+            )
+        )
+        with Session(self.engine) as session:
+            row = session.execute(statement).mappings().first()
+        if row is None:
+            return None
+        publication = dict(row)
+        publication["retry_eligible"] = (
+            publication["publication_status"] == "failed"
+            and publication["publication_branch"] is not None
+            and publication["has_owned_consumed_approval"]
+        )
+        publication.pop("publication_branch")
+        publication.pop("has_owned_consumed_approval")
+        publication["updated_at"] = publication["updated_at"].isoformat()
+        return publication
 
     def consume_fix_approval(
         self,

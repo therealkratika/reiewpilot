@@ -38,7 +38,7 @@ outcomes are never retried automatically or unlocked by a new approval.
 | Webhook signature and event handling | Raw-body HMAC verification, PR action filtering, bounded request body, and durable queue enqueueing are implemented. | Complete | Delivery is deduplicated by repository/PR/head SHA, regardless of action; this is intentional for the same reviewed head but means a completed head is not revisited. | Keep behavior documented and introduce a database retention/reenqueue policy if long-term event history grows or same-head reruns are needed. | `apps/agents/app/webhook.py`, `main.py`, `job_queue.py`, `apps/agents/tests/test_webhook.py` |
 | Durable jobs and worker leases | RQ stores jobs in Redis; retries use scheduled intervals; independent worker uses token-fenced lease claim/refresh/release and checks ownership before publishing. | Partial | Actual Redis/process-kill recovery and provider outage behavior have not been integration-tested in deployment. Redis durability depends on the selected service. | Verify Redis persistence/recovery guarantees and monitor failed jobs, retries, worker health, and queue depth. | `apps/agents/app/job_queue.py`, `tasks.py`, `worker.py`, `webhook.py`, `render.yaml` |
 | Database persistence | Alembic migrations and SQLAlchemy models persist repositories, PRs, jobs, reviews, findings, fixes, and publication status; SQLite is local fallback and PostgreSQL is shared deployment storage. | Partial | Application job/dedup records have no expiry; PostgreSQL deployment migration was not verified against a live server in this audit. | Establish retention and backup policies; test migrations against the deployed PostgreSQL major version before rollout. | `apps/agents/app/database.py`, `models.py`, `apps/agents/migrations/`, `docker-compose.yml`, `render.yaml` |
-| Dashboard | React UI runs reviews and displays findings, fix proposals, validation, and publication results; API errors are surfaced in the UI. | Partial | History/settings navigation and service-connected indicator are placeholders; there is no authenticated user session. | Implement or remove placeholder navigation and connection status; integrate authentication before public deployment. | `apps/web/src/pages/Dashboard.jsx`, `ReviewForm.jsx`, `services/api.js` |
+| Dashboard | Authenticated React workspace shows persisted fix publication states, confirmed commit links, explicit reconciliation, and backend-eligible manual retries; API errors are surfaced. | Partial | History/settings navigation and service-connected indicator remain placeholders; browser-level component interaction tests are not configured. | Keep publication controls tied to backend status and authorization; add browser-level tests if the dashboard workflows expand. | `apps/web/src/pages/Dashboard.jsx`, `ReviewForm.jsx`, `services/api.js`, `services/publicationStatus.js` |
 | Frontend API failures | API client reports backend JSON details, text errors, malformed JSON, and network failures; Node tests cover these cases. | Complete | Tests exercise API service behavior, not browser-level UI rendering or user interaction. | Add component/browser tests when the UI workflows expand. | `apps/web/src/services/api.js`, `apps/web/tests/api.test.js`, `apps/web/package.json` |
 | Docker-based validation | Input paths and size/count are bounded; Node checks run in a network-disabled, constrained Docker container. | Partial | JavaScript-only and requires Docker daemon. Native Render API has no configured Docker daemon or separate validator. | Use a separately isolated validation worker for hosted validation; do not expose the host Docker socket. | `apps/agents/app/validator.py`, `main.py`, `apps/agents/Dockerfile`, `render.yaml` |
 | Express API scaffold | Standalone Express placeholder has health and schema-validated request routes. | Partial | Not used by the dashboard or deployment; returns a placeholder queue response. | Keep clearly marked as a scaffold or remove only after its intended lifecycle is decided. | `apps/api/src/server.ts`, `apps/api/package.json` |
@@ -50,8 +50,8 @@ outcomes are never retried automatically or unlocked by a new approval.
 
 ## Verification
 
-- Backend: `cd apps/agents && python3 -m pytest -q` — **132 passed** on 2026-12-03.
-- Frontend: `cd apps/web && npm test` — **4 passed**.
+- Backend: `cd apps/agents && python3 -m pytest -q` — **135 passed** on 2026-12-03.
+- Frontend: `cd apps/web && npm test` — **18 passed** on 2026-12-03.
 - Frontend: `cd apps/web && npm run build` — **passed**.
 - Express scaffold: `cd apps/api && npm run typecheck` — **passed** with Zod 4.6.7.
 - `npm audit --audit-level=high` in both Node projects — **0 vulnerabilities**.
@@ -72,5 +72,5 @@ outcomes are never retried automatically or unlocked by a new approval.
 3. Configure and deploy the frontend separately, setting its public API URL
    and the API's exact allowed origin.
 4. Add readiness/monitoring and, if required, an isolated hosted validator.
-5. Improve UI navigation/status and add browser-level tests as those features
-   become real product workflows.
+5. Improve remaining history/settings navigation and add browser-level
+   interaction tests as those workflows expand.

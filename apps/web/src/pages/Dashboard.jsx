@@ -1,6 +1,19 @@
-import { useState } from "react";
+import { useRef, useState } from "react";
 import ReviewForm from "../components/ReviewForm";
-import { approveAndPublishFix, runReviewPipeline } from "../services/api";
+import {
+  approveAndPublishFix,
+  getFixPublicationStatus,
+  reconcileFixPublication,
+  retryFixPublication,
+  runReviewPipeline,
+} from "../services/api";
+import {
+  canReconcilePublication,
+  canRetryPublication,
+  getPublicationView,
+  mergePublicationIntoReview,
+  runExclusive,
+} from "../services/publicationStatus";
 
 function StatCard({ label, value, detail, tone = "" }) {
   return (
@@ -64,7 +77,21 @@ function FindingsSection({ review }) {
   );
 }
 
-function FixSection({ fix, onPublish, publishing, publishResult }) {
+function FixSection({
+  fix,
+  publicationAction,
+  publicationError,
+  onApproveAndPublish,
+  onReconcile,
+  onRetry,
+}) {
+  const publication = fix?.publication_status
+    ? fix
+    : null;
+  const status = publication?.publication_status;
+  const statusView = getPublicationView(publication);
+  const actionBusy = Boolean(publicationAction);
+
   return (
     <section className="panel">
       <div className="panel-heading">
@@ -89,18 +116,71 @@ function FixSection({ fix, onPublish, publishing, publishResult }) {
               <pre className="code-block patch-block">{fix.patch || "No patch was returned."}</pre>
             </div>
           </div>
-          {fix.status === "proposal_ready" && fix.proposal_id && (
+          {fix.proposal_id && (
+            <div className={`publication-status publication-${statusView.tone}`} aria-live="polite">
+              <div className="publication-status-heading">
+                <strong>Publication status</strong>
+                <span className={`status-pill status-publication-${statusView.tone}`}>
+                  {statusView.label}
+                </span>
+              </div>
+              <p>{statusView.message}</p>
+              {statusView.commitUrl && (
+                <a href={statusView.commitUrl} target="_blank" rel="noreferrer">
+                  View GitHub commit ↗
+                </a>
+              )}
+              {status === "published" && !statusView.commitUrl && publication.commit_sha && (
+                <code>Commit {publication.commit_sha}</code>
+              )}
+            </div>
+          )}
+          {status === "pending" && fix.status === "proposal_ready" && fix.proposal_id && (
             <div className="publish-action">
               <div><strong>Human approval required</strong><span>Review the patch above before creating a commit on the PR branch.</span></div>
-              <button className="primary-button" onClick={onPublish} disabled={publishing}>
-                {publishing ? "Publishing..." : "Approve & publish fix"}
+              <button className="primary-button" onClick={onApproveAndPublish} disabled={actionBusy}>
+                {publicationAction === "approve" ? "Publishing..." : "Approve & publish fix"}
               </button>
             </div>
           )}
-          {publishResult && (
-            <div className={`publish-result ${publishResult.published ? "publish-success" : "publish-warning"}`}>
-              <strong>{publishResult.published ? "Fix published" : publishResult.status.replaceAll("_", " ")}</strong>
-              <span>{publishResult.commit_url ? <a href={publishResult.commit_url} target="_blank" rel="noreferrer">View commit ↗</a> : publishResult.message}</span>
+          {canReconcilePublication(publication) && (
+            <div className="publish-action">
+              <div>
+                <strong>Check the publication outcome</strong>
+                <span>This action only checks GitHub; it never creates or retries a commit.</span>
+              </div>
+              <button className="secondary-button" onClick={onReconcile} disabled={actionBusy}>
+                {publicationAction === "reconcile" ? "Reconciling..." : "Reconcile publication"}
+              </button>
+            </div>
+          )}
+          {canRetryPublication(publication) && (
+            <div className="publish-action">
+              <div>
+                <strong>Retry after definite failure</strong>
+                <span>The backend will recheck approval, permissions and the PR head before retrying.</span>
+              </div>
+              <button className="primary-button" onClick={onRetry} disabled={actionBusy}>
+                {publicationAction === "retry" ? "Retrying..." : "Retry publication"}
+              </button>
+            </div>
+          )}
+          {publicationAction && (
+            <div className="publication-progress" role="status">
+              <span className="spinner" />
+              <span>
+                {publicationAction === "reconcile"
+                  ? "Checking GitHub for the intended commit..."
+                  : publicationAction === "retry"
+                    ? "Submitting an explicit retry request..."
+                    : "Submitting the approved publication request..."}
+              </span>
+            </div>
+          )}
+          {publicationError && (
+            <div className="publish-result publish-warning" role="alert">
+              <strong>Publication action needs attention</strong>
+              <span>{publicationError}</span>
             </div>
           )}
         </>
@@ -146,16 +226,27 @@ export default function Dashboard({ user, onLogout }) {
   const [result, setResult] = useState(null);
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
-  const [publishing, setPublishing] = useState(false);
-  const [publishResult, setPublishResult] = useState(null);
+  const [publicationAction, setPublicationAction] = useState("");
+  const [publicationError, setPublicationError] = useState("");
+  const publicationLock = useRef(false);
   const [logoutError, setLogoutError] = useState("");
 
   async function submit(request) {
     setBusy(true);
     setError("");
     try {
-      setResult(await runReviewPipeline(request));
-      setPublishResult(null);
+      const reviewResult = await runReviewPipeline(request);
+      setResult(reviewResult);
+      setPublicationError("");
+      const proposalId = reviewResult?.fix?.proposal_id;
+      if (proposalId) {
+        try {
+          const publication = await getFixPublicationStatus(proposalId);
+          setResult((current) => mergePublicationIntoReview(current, proposalId, publication));
+        } catch (statusError) {
+          setPublicationError(statusError.message);
+        }
+      }
     } catch (requestError) {
       setResult(null);
       setError(requestError.message);
@@ -164,20 +255,75 @@ export default function Dashboard({ user, onLogout }) {
     }
   }
 
+  async function refreshPublication(proposalId) {
+    const publication = await getFixPublicationStatus(proposalId);
+    setResult((current) => mergePublicationIntoReview(current, proposalId, publication));
+  }
+
+  async function runPublicationAction(action, requestAction) {
+    const fix = result?.fix;
+    if (!fix?.proposal_id) return;
+    await runExclusive(publicationLock, async () => {
+      setPublicationAction(action);
+      setPublicationError("");
+      try {
+        const response = await requestAction(fix.proposal_id);
+        if (typeof response.publication_status === "string") {
+          setResult((current) => mergePublicationIntoReview(
+            current,
+            fix.proposal_id,
+            response,
+          ));
+        } else if (typeof response.status === "string") {
+          setResult((current) => mergePublicationIntoReview(
+            current,
+            fix.proposal_id,
+            {
+              publication_status: response.status,
+              commit_sha: response.commit_sha ?? current?.fix?.commit_sha,
+              commit_url: response.commit_url ?? current?.fix?.commit_url,
+              retry_eligible: response.status === "failed"
+                ? current?.fix?.retry_eligible
+                : false,
+            },
+          ));
+        }
+        try {
+          await refreshPublication(fix.proposal_id);
+        } catch (statusError) {
+          setPublicationError(
+            `The request completed, but publication status could not be refreshed: ${statusError.message}`,
+          );
+        }
+      } catch (actionError) {
+        setPublicationError(actionError.message);
+        try {
+          await refreshPublication(fix.proposal_id);
+        } catch (statusError) {
+          setPublicationError(
+            `${actionError.message} The saved status could not be refreshed: ${statusError.message}`,
+          );
+        }
+      } finally {
+        setPublicationAction("");
+      }
+    });
+  }
+
   async function publishAcceptedFix() {
     const fix = result?.fix;
     const pullRequest = result?.pull_request;
     if (!fix?.proposal_id || !pullRequest?.head_sha) return;
     if (!window.confirm("Create a commit with this fix on the pull request branch? This cannot be undone automatically.")) return;
-    setPublishing(true);
-    setPublishResult(null);
-    try {
-      setPublishResult(await approveAndPublishFix(fix.proposal_id));
-    } catch (publishError) {
-      setPublishResult({ published: false, status: "failed", message: publishError.message });
-    } finally {
-      setPublishing(false);
-    }
+    await runPublicationAction("approve", approveAndPublishFix);
+  }
+
+  async function reconcilePublication() {
+    await runPublicationAction("reconcile", reconcileFixPublication);
+  }
+
+  async function retryPublication() {
+    await runPublicationAction("retry", retryFixPublication);
   }
 
   const findings = result?.review?.findings ?? [];
@@ -250,7 +396,14 @@ export default function Dashboard({ user, onLogout }) {
             </div>
             {result.review?.summary && <div className="summary-callout"><span className="summary-icon">✦</span><div><strong>Review summary</strong><p>{result.review.summary}</p></div></div>}
             <FindingsSection review={result.review} />
-            <FixSection fix={result.fix} onPublish={publishAcceptedFix} publishing={publishing} publishResult={publishResult} />
+            <FixSection
+              fix={result.fix}
+              publicationAction={publicationAction}
+              publicationError={publicationError}
+              onApproveAndPublish={publishAcceptedFix}
+              onReconcile={reconcilePublication}
+              onRetry={retryPublication}
+            />
             <ValidationSection validation={result.validation} />
           </>
         )}

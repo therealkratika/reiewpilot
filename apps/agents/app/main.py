@@ -1272,6 +1272,20 @@ def get_review_history(user: AuthenticatedUser = Depends(get_current_user)):
     return {"reviews": ReviewDatabase().list_user_review_history(user.id)}
 
 
+@app.get("/v1/github/fixes/{fix_proposal_id}/status")
+def get_github_fix_publication_status(
+    fix_proposal_id: int,
+    user: AuthenticatedUser = Depends(get_current_user),
+):
+    publication = ReviewDatabase().get_user_fix_publication_status(
+        fix_proposal_id,
+        user.id,
+    )
+    if publication is None:
+        raise HTTPException(status_code=404, detail="Fix proposal was not found.")
+    return publication
+
+
 # GitHub pull request review pipeline
 @app.post(
     "/v1/github/pulls/{owner}/{repo}/{pull_number}/review-pipeline"
@@ -1313,7 +1327,10 @@ def github_review_pipeline(
         if review_id is not None and isinstance(result.get("fix"), dict):
             proposal_id = database.get_fix_proposal_id(review_id)
             if proposal_id is not None:
+                proposal = database.get_fix_proposal(proposal_id)
                 result["fix"]["proposal_id"] = proposal_id
+                if proposal is not None:
+                    result["fix"]["publication_status"] = proposal["publication_status"]
         logger.info(
             "Review pipeline completed user_id=%s repository=%s/%s pull=%s",
             user.id,

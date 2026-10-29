@@ -1,5 +1,6 @@
 from datetime import datetime, timedelta, timezone
 from concurrent.futures import ThreadPoolExecutor
+from json import loads
 from threading import Lock
 from urllib.parse import parse_qs, urlparse
 
@@ -12,7 +13,7 @@ from app import auth, main
 from app.auth import AuthenticatedUser
 from app.database import ReviewDatabase
 from app.github_client import GitHubAPIError, GitHubCommitOutcomeUnknown
-from app.schemas import GitHubFixPublishInput, GitHubPublishInput
+from app.schemas import GitHubFixPublishInput, GitHubPipelineInput, GitHubPublishInput
 
 
 def _request(method="GET", cookies=None, headers=None):
@@ -751,6 +752,72 @@ def test_new_approval_is_rejected_for_unknown_publication(monkeypatch):
     with pytest.raises(HTTPException) as blocked:
         main.approve_fix_proposal(22, user)
     assert blocked.value.status_code == 409
+
+
+def test_fix_publication_status_route_is_user_scoped(monkeypatch):
+    user = AuthenticatedUser(7, 707, "user", "User", "", "token", "session", "csrf")
+    status_result = {
+        "fix_proposal_id": 22,
+        "publication_status": "failed",
+        "commit_sha": None,
+        "commit_url": None,
+        "updated_at": "2026-12-03T00:00:00+00:00",
+        "retry_eligible": True,
+    }
+
+    class FakeDatabase:
+        def get_user_fix_publication_status(self, proposal_id, user_id):
+            assert (proposal_id, user_id) == (22, 7)
+            return status_result
+
+    monkeypatch.setattr(main, "ReviewDatabase", FakeDatabase)
+    assert main.get_github_fix_publication_status(22, user) == status_result
+
+    class MissingDatabase:
+        def get_user_fix_publication_status(self, proposal_id, user_id):
+            assert (proposal_id, user_id) == (22, 7)
+            return None
+
+    monkeypatch.setattr(main, "ReviewDatabase", MissingDatabase)
+    with pytest.raises(HTTPException) as denied:
+        main.get_github_fix_publication_status(22, user)
+    assert denied.value.status_code == 404
+
+
+def test_review_pipeline_returns_persisted_fix_publication_status(monkeypatch):
+    user = AuthenticatedUser(7, 707, "user", "User", "", "token", "session", "csrf")
+    pipeline_result = {
+        "fix": {"status": "proposal_ready"},
+        "pull_request": {"head_sha": "a" * 40},
+    }
+
+    class FakeDatabase:
+        def save_review_result(self, *_args, **_kwargs):
+            return 15
+
+        def get_fix_proposal_id(self, review_id):
+            assert review_id == 15
+            return 22
+
+        def get_fix_proposal(self, proposal_id):
+            assert proposal_id == 22
+            return {"publication_status": "pending"}
+
+    monkeypatch.setattr(main, "authorize_repository", lambda *_args: object())
+    monkeypatch.setattr(main, "run_github_review_pipeline", lambda *_args, **_kwargs: pipeline_result)
+    monkeypatch.setattr(main, "ReviewDatabase", FakeDatabase)
+
+    response = main.github_review_pipeline(
+        "acme",
+        "widgets",
+        2,
+        GitHubPipelineInput(propose_fix=True, target_file="src/index.js"),
+        user,
+    )
+    body = loads(response.body)
+
+    assert body["fix"]["proposal_id"] == 22
+    assert body["fix"]["publication_status"] == "pending"
 
 
 def test_expected_head_conflict_is_definite_failure_and_next_retry_checks_head(monkeypatch):

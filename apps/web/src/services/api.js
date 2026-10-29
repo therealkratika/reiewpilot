@@ -136,6 +136,44 @@ export async function approveAndPublishFix(fixProposalId) {
   return publishFix({ approvalId: approval.approval_id, dryRun: false });
 }
 
+async function fixPublicationRequest(url, method, fallbackMessage) {
+  let response;
+  try {
+    response = await apiFetch(url, { method });
+  } catch {
+    throw new Error("Unable to reach the ReviewPilot API. Is the backend running?");
+  }
+  const body = await readResponseBody(response);
+  if (!response.ok) {
+    throw new Error(typeof body.detail === "string" ? body.detail : fallbackMessage);
+  }
+  return body;
+}
+
+export async function getFixPublicationStatus(fixProposalId) {
+  return fixPublicationRequest(
+    `${apiUrl}/v1/github/fixes/${fixProposalId}/status`,
+    "GET",
+    "Could not load fix publication status.",
+  );
+}
+
+export async function reconcileFixPublication(fixProposalId) {
+  return fixPublicationRequest(
+    `${apiUrl}/v1/github/fixes/${fixProposalId}/reconcile`,
+    "POST",
+    "Could not reconcile fix publication.",
+  );
+}
+
+export async function retryFixPublication(fixProposalId) {
+  return fixPublicationRequest(
+    `${apiUrl}/v1/github/fixes/${fixProposalId}/retry`,
+    "POST",
+    "Could not retry fix publication.",
+  );
+}
+
 export async function getCurrentUser() {
   let response;
   try {

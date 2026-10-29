@@ -3,9 +3,12 @@ import { afterEach, test } from "node:test";
 
 import {
   approveAndPublishFix,
+  getFixPublicationStatus,
   getCurrentUser,
   logout,
   publishFix,
+  reconcileFixPublication,
+  retryFixPublication,
   runReviewPipeline,
 } from "../src/services/api.js";
 
@@ -122,4 +125,64 @@ test("review API translates network failures into actionable errors", async () =
     runReviewPipeline({ owner: "acme", repo: "widgets", pullNumber: 7 }),
     { message: "Unable to reach the ReviewPilot API. Is the backend running?" },
   );
+});
+
+test("publication status reads the exact proposal status endpoint", async () => {
+  const requests = [];
+  globalThis.fetch = async (url, options) => {
+    requests.push({ url, options });
+    return response({
+      ok: true,
+      body: {
+        fix_proposal_id: 22,
+        publication_status: "failed",
+        retry_eligible: true,
+      },
+    });
+  };
+
+  const status = await getFixPublicationStatus(22);
+
+  assert.equal(status.publication_status, "failed");
+  assert.match(requests[0].url, /\/v1\/github\/fixes\/22\/status$/);
+  assert.equal(requests[0].options.method, "GET");
+  assert.equal(requests[0].options.credentials, "include");
+});
+
+test("reconciliation and retry use explicit CSRF-protected proposal endpoints", async () => {
+  const requests = [];
+  globalThis.fetch = async (url, options) => {
+    requests.push({ url, options });
+    if (url.endsWith("/v1/auth/me")) {
+      return response({ ok: true, body: { user: { username: "octocat" } } });
+    }
+    if (url.endsWith("/v1/auth/csrf")) {
+      return response({ ok: true, body: { csrf_token: "publication-csrf" } });
+    }
+    return response({ ok: true, body: { status: "outcome_unknown" } });
+  };
+
+  await getCurrentUser();
+  await reconcileFixPublication(22);
+  await retryFixPublication(22);
+
+  assert.match(requests[2].url, /\/v1\/github\/fixes\/22\/reconcile$/);
+  assert.match(requests[3].url, /\/v1\/github\/fixes\/22\/retry$/);
+  for (const request of requests.slice(2)) {
+    assert.equal(request.options.method, "POST");
+    assert.equal(request.options.credentials, "include");
+    assert.equal(request.options.headers.get("X-CSRF-Token"), "publication-csrf");
+  }
+});
+
+test("publication API surfaces backend authorization and stale-head errors", async () => {
+  globalThis.fetch = async () => response({
+    ok: false,
+    status: 409,
+    body: { detail: "The PR head or branch changed after approval." },
+  });
+
+  await assert.rejects(retryFixPublication(22), {
+    message: "The PR head or branch changed after approval.",
+  });
 });
