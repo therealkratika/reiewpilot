@@ -492,7 +492,7 @@ def test_auth_migration_preserves_existing_review_rows(tmp_path):
     url = f"sqlite:///{database_path}"
     config = Config(str(AGENT_ROOT / "alembic.ini"))
     config.set_main_option("sqlalchemy.url", url)
-    command.upgrade(config, "0001_initial")
+    command.upgrade(config, "0004_fix_publication_branch")
 
     engine = create_engine(url)
     with engine.begin() as connection:
@@ -521,10 +521,35 @@ def test_auth_migration_preserves_existing_review_rows(tmp_path):
             ),
             {"sha": "a" * 40},
         )
+        connection.execute(
+            text(
+                "INSERT INTO fix_proposals "
+                "(id, review_id, file_path, explanation, updated_code, patch, tests_to_add, "
+                "assumptions, structural_validation, publication_status, publication_attempted_at, "
+                "publication_error, publication_branch, created_at, updated_at) "
+                "VALUES (1, 1, 'src/index.js', 'Existing fix', 'safe()', 'patch', '[]', '[]', '{}', "
+                "'failed', '2025-01-02', 'GitHub rejected the request.', 'feature', "
+                "'2025-01-01', '2025-01-02')"
+            )
+        )
     command.upgrade(config, "head")
 
     with engine.connect() as connection:
         row = connection.execute(
             text("SELECT id, summary, user_id FROM review_history WHERE id=1")
         ).one()
+        proposal = connection.execute(
+            text(
+                "SELECT id, publication_status, publication_attempted_at, publication_error, "
+                "publication_branch, publication_attempt_count FROM fix_proposals WHERE id=1"
+            )
+        ).one()
     assert row == (1, "Existing review", None)
+    assert proposal == (
+        1,
+        "failed",
+        "2025-01-02",
+        "GitHub rejected the request.",
+        "feature",
+        1,
+    )

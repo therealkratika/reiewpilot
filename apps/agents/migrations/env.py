@@ -30,11 +30,17 @@ def run_migrations_online() -> None:
         prefix="sqlalchemy.",
         poolclass=pool.NullPool,
     )
-    with connectable.connect() as connection:
-        has_advisory_lock = connection.dialect.name == "postgresql"
+    lock_connection = None
+    try:
+        with connectable.connect() as probe:
+            has_advisory_lock = probe.dialect.name == "postgresql"
         if has_advisory_lock:
-            connection.execute(text("SELECT pg_advisory_lock(93281746)"))
-        try:
+            lock_connection = connectable.connect().execution_options(
+                isolation_level="AUTOCOMMIT"
+            )
+            lock_connection.execute(text("SELECT pg_advisory_lock(93281746)"))
+
+        with connectable.connect() as connection:
             context.configure(
                 connection=connection,
                 target_metadata=target_metadata,
@@ -42,9 +48,12 @@ def run_migrations_online() -> None:
             )
             with context.begin_transaction():
                 context.run_migrations()
-        finally:
-            if has_advisory_lock:
-                connection.execute(text("SELECT pg_advisory_unlock(93281746)"))
+    finally:
+        if lock_connection is not None:
+            try:
+                lock_connection.execute(text("SELECT pg_advisory_unlock(93281746)"))
+            finally:
+                lock_connection.close()
 
 
 if context.is_offline_mode():

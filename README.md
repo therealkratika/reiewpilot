@@ -216,6 +216,14 @@ before commit creation, and consumes the approval once. Dry-run remains the
 backend default. Use HTTPS and a stable, secret `SESSION_ENCRYPTION_KEY` in
 production.
 
+Publication status is stored against the exact fix proposal. A definite GitHub
+rejection is marked `failed` and may be retried only through the explicit retry
+endpoint after the server rechecks ownership, repository write permission, and
+the original PR head and branch. A timeout or interrupted request is marked
+`outcome_unknown`; reconcile it before any further action. Reconciliation only
+checks GitHub for the intended commit and never creates commits. Unknown
+outcomes cannot be retried automatically or through the manual retry endpoint.
+
 ## API endpoints
 
 The interactive OpenAPI reference is available at `/docs`.
@@ -240,6 +248,9 @@ The interactive OpenAPI reference is available at `/docs`.
 | `POST /v1/github/reviews/publish` | Publish an explicitly supplied review; dry-run defaults to `true`. |
 | `POST /v1/github/fixes/{fix_proposal_id}/approve` | Create a server-side approval bound to a proposal and the current PR head. |
 | `POST /v1/github/fixes/publish` | Publish the stored proposal using a server-issued `approval_id`; dry-run defaults to `true`. |
+| `GET /v1/github/fixes/{fix_proposal_id}/status` | Read the authenticated user's persisted publication status and retry eligibility. |
+| `POST /v1/github/fixes/{fix_proposal_id}/reconcile` | Check GitHub for a commit after an uncertain publication; does not create commits. |
+| `POST /v1/github/fixes/{fix_proposal_id}/retry` | Explicitly retry a definitely failed publication after server-side eligibility checks. |
 | `GET /v1/reviews/history` | Return only the authenticated user's manual review history. |
 
 `/v1/github/webhooks` is the only public operational API route; it requires the
@@ -260,6 +271,14 @@ Run the backend tests from `apps/agents`:
 python -m pytest -q
 ```
 
+For a manual schema upgrade from `apps/agents`, run:
+
+```bash
+alembic upgrade head
+```
+
+The API also applies pending Alembic migrations during startup.
+
 Run frontend API tests and a production build from `apps/web`:
 
 ```bash
@@ -267,6 +286,10 @@ npm ci
 npm test
 npm run build
 ```
+
+The frontend test command runs the existing Node API/status tests followed by
+rendered Dashboard tests with Vitest, jsdom, and React Testing Library. Dashboard
+tests mock API responses and do not call GitHub or Gemini.
 
 The Express scaffold can be typechecked separately from `apps/api` with
 `npm ci && npm run typecheck`; it is not used by the main dashboard flow.
