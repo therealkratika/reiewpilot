@@ -84,7 +84,8 @@ def test_job_status_maps_rq_failed_status(monkeypatch):
     assert response.json()["status"] == "failed"
 
 
-def test_sensitive_api_rejects_unauthenticated_requests():
+def test_sensitive_api_rejects_unauthenticated_requests(monkeypatch):
+    monkeypatch.delenv("REDIS_URL", raising=False)
     app.dependency_overrides.pop(main.get_current_user, None)
     try:
         response = client.get("/v1/reviews/history")

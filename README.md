@@ -265,7 +265,7 @@ worker/service.
 
 ## Testing and dependency pinning
 
-Run the backend tests from `apps/agents`:
+Run the backend tests from the repository root or `apps/agents`:
 
 ```bash
 python -m pytest -q
