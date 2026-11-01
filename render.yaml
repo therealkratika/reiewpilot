@@ -23,6 +23,10 @@ services:
         value: "1"
       - key: APP_ENV
         value: production
+      - key: OPENAI_API_KEY
+        sync: false
+      - key: OPENAI_MODEL
+        value: gpt-4.1-mini
       - key: GEMINI_API_KEY
         sync: false
       - key: GEMINI_MODEL
@@ -71,6 +75,10 @@ services:
         value: 3.12.8
       - key: PYTHONUNBUFFERED
         value: "1"
+      - key: OPENAI_API_KEY
+        sync: false
+      - key: OPENAI_MODEL
+        value: gpt-4.1-mini
       - key: GEMINI_API_KEY
         sync: false
       - key: GEMINI_MODEL

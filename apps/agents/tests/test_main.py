@@ -1,9 +1,13 @@
+from json import loads
+
 import pytest
 from fastapi.testclient import TestClient
 
 from app import main
 from app.auth import AuthenticatedUser
 from app.main import app
+from app.reviewer import OpenAIConfigurationError, OpenAIRequestError
+from app.schemas import ReviewAnalysis, ReviewInput
 
 
 client = TestClient(app)
@@ -82,6 +86,63 @@ def test_job_status_maps_rq_failed_status(monkeypatch):
 
     assert response.status_code == 200
     assert response.json()["status"] == "failed"
+
+
+def test_failed_job_status_is_preserved_when_quota_error_finishes_rq_job(monkeypatch):
+    class FakeDatabase:
+        def get_job(self, job_id):
+            return {
+                "job_id": job_id,
+                "owner": "acme",
+                "repo": "widgets",
+                "status": "failed",
+            }
+
+    monkeypatch.setattr(main, "ReviewDatabase", FakeDatabase)
+    monkeypatch.setattr(main, "authorize_repository", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(main, "queued_job_status", lambda job_id: "finished")
+
+    response = client.get("/v1/github/jobs/quota-failure")
+
+    assert response.status_code == 200
+    assert response.json()["status"] == "failed"
+    assert response.json()["queue_status"] == "finished"
+
+
+def test_review_api_reports_openai_model(monkeypatch):
+    monkeypatch.setattr(main, "authorize_repository", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(
+        main,
+        "analyze_diff",
+        lambda _diff: ReviewAnalysis(summary="No findings.", findings=[]),
+    )
+    monkeypatch.delenv("OPENAI_MODEL", raising=False)
+    payload = ReviewInput(
+        repository="acme/widgets",
+        pull_request_number=7,
+        head_sha="a" * 40,
+        diff="diff",
+    )
+
+    response = main.analyze_review(payload, TEST_USER)
+
+    assert loads(response.body)["model"] == "gpt-4.1-mini"
+
+
+def test_openai_authentication_error_maps_to_401_without_provider_message():
+    error = OpenAIRequestError(401, retryable=False)
+
+    response = main.provider_error(error, "Reviewer")
+
+    assert response.status_code == 401
+    assert "OpenAI API request failed" in response.detail
+
+
+def test_missing_openai_configuration_maps_to_503():
+    response = main.provider_error(OpenAIConfigurationError(), "Reviewer")
+
+    assert response.status_code == 503
+    assert response.detail == "OPENAI_API_KEY is not configured."
 
 
 def test_sensitive_api_rejects_unauthenticated_requests(monkeypatch):

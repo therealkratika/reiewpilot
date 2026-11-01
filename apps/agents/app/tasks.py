@@ -8,6 +8,7 @@ from redis.exceptions import RedisError
 from rq import get_current_job
 
 from .database import ReviewDatabase
+from .reviewer import OpenAIConfigurationError, OpenAIQuotaError, OpenAIRequestError
 from .webhook import (
     RedisWebhookEventStore,
     WebhookLeaseLostError,
@@ -96,7 +97,13 @@ def process_webhook_review_job(job_id: str, event: dict[str, Any]) -> dict[str, 
         return {"status": result.get("status", "completed")}
     except Exception as exc:
         current_job = get_current_job()
-        retrying = bool(current_job and current_job.retries_left)
+        openai_request_failure = (
+            exc if isinstance(exc, OpenAIRequestError) else None
+        )
+        quota_exhausted = isinstance(exc, OpenAIQuotaError)
+        retrying = bool(current_job and current_job.retries_left) and (
+            openai_request_failure is None or openai_request_failure.retryable
+        )
         try:
             database.update_job(
                 job_id,
@@ -105,6 +112,29 @@ def process_webhook_review_job(job_id: str, event: dict[str, Any]) -> dict[str, 
             )
         except Exception:
             logger.exception("Could not persist failure status for webhook job %s", job_id)
+        if openai_request_failure is not None:
+            if quota_exhausted:
+                reason = "OpenAI account quota is exhausted"
+            elif isinstance(openai_request_failure, OpenAIConfigurationError):
+                reason = "OPENAI_API_KEY is not configured"
+            elif openai_request_failure.status_code is not None:
+                reason = (
+                    "OpenAI request failed with status "
+                    f"{openai_request_failure.status_code}"
+                )
+            else:
+                reason = "OpenAI request failed because of a connection error"
+            logger.error(
+                "Webhook job %s failed for %s PR #%s: %s%s.",
+                job_id,
+                f"{event['owner']}/{event['repo']}",
+                event["pull_number"],
+                reason,
+                "; retrying" if retrying else "; not retrying",
+            )
+            if not openai_request_failure.retryable:
+                return {"status": "failed"}
+            raise
         logger.exception(
             "Webhook job %s failed for %s PR #%s",
             job_id,

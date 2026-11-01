@@ -1,8 +1,9 @@
 # ReviewPilot
 
 ReviewPilot is a monorepo for AI-assisted GitHub pull-request reviews. The
-primary application is a React dashboard backed by a FastAPI service, Gemini,
-GitHub, Redis/RQ, and SQLAlchemy persistence.
+primary application is a React dashboard backed by a FastAPI service, OpenAI
+for review analysis, Gemini for fix proposals, GitHub, Redis/RQ, and SQLAlchemy
+persistence.
 
 ## Architecture
 
@@ -22,7 +23,8 @@ rest. User-triggered GitHub operations use that user's credential and check
 live repository permissions. Fix approval records are bound to an exact
 proposal, repository, PR, head SHA, user, and expiry.
 
-The API fetches GitHub pull request data and asks Gemini to analyze the diff.
+The API fetches GitHub pull request data and asks OpenAI to analyze the diff.
+Gemini generates fix proposals after a review when requested.
 Webhooks remain publicly accessible only through HMAC signature verification
 and are enqueued as uniquely identified RQ jobs in Redis; a separate worker
 reviews the pull request. SQLAlchemy stores repository and PR metadata,
@@ -56,10 +58,11 @@ limitations and highest-priority risks.
 
 4. For local HTTP development, keep `SESSION_COOKIE_SECURE=false` and
    `SESSION_COOKIE_SAMESITE=lax`. Use `true` and `none` only with HTTPS.
-5. Set `GEMINI_API_KEY`, `GITHUB_TOKEN`, and `GITHUB_WEBHOOK_SECRET` if you
-   plan to use those features. `GITHUB_TOKEN` is for webhook worker activity;
-   user-triggered API operations use each signed-in user's GitHub App token.
-   Keep real credentials out of Git.
+5. Set `OPENAI_API_KEY` for code reviews and `GEMINI_API_KEY` for fix
+   proposals. Set `GITHUB_TOKEN` and `GITHUB_WEBHOOK_SECRET` for webhook
+   processing. `GITHUB_TOKEN` is for webhook worker activity; user-triggered
+   GitHub operations use each signed-in user's GitHub App token. Keep real
+   credentials out of Git.
 6. From the repository root, run:
 
    ```bash
@@ -127,15 +130,17 @@ npm run dev
 ## Environment variables
 
 The root `.env.example` is a safe template; it contains no credentials.
-Compose passes the root `.env` to the backend and overrides the database and
-Redis URLs to use its services. Set production secrets in the hosting
-provider's secret/environment settings, not in source control or frontend
-variables.
+Compose passes the root `.env` to both the agents API and worker and overrides
+the database and Redis URLs to use its services. Set production secrets in the
+hosting provider's secret/environment settings, not in source control or
+frontend variables.
 
 | Variable | Used by | Purpose and default |
 |---|---|---|
-| `GEMINI_API_KEY` | FastAPI | Gemini API credential. `GOOGLE_API_KEY` is accepted as a compatibility fallback. |
-| `GEMINI_MODEL` | FastAPI | Optional shared model override. Without it, review uses `gemini-2.5-flash` and fix proposals use `gemini-3.8-flash`. |
+| `OPENAI_API_KEY` | FastAPI/worker | OpenAI API credential for PR review analysis. |
+| `OPENAI_MODEL` | FastAPI/worker | OpenAI review model; defaults to `gpt-4.1-mini`. |
+| `GEMINI_API_KEY` | FastAPI | Gemini API credential used for fix proposals. `GOOGLE_API_KEY` is accepted as a compatibility fallback for this feature. |
+| `GEMINI_MODEL` | FastAPI | Optional Gemini fix-proposal model; defaults to `gemini-3.8-flash`. |
 | `GITHUB_TOKEN` | FastAPI/worker | Server credential used by webhook worker activity. Restrict its repository scope and permissions. Interactive API requests use the authenticated user's GitHub App access token instead. |
 | `GITHUB_APP_CLIENT_ID` | FastAPI | GitHub App OAuth client identifier. |
 | `GITHUB_APP_CLIENT_SECRET` | FastAPI | GitHub App OAuth client secret. Server-only; never expose it to Vite. |
@@ -156,8 +161,9 @@ variables.
 | `VITE_AGENTS_URL` | Vite dashboard | Legacy fallback for `VITE_API_URL`; Compose uses this name. |
 | `API_PORT` | Express scaffold only | Express scaffold port; defaults to `4000`. It does not configure FastAPI or Compose. |
 
-Never put `GITHUB_TOKEN`, `GEMINI_API_KEY`, or `GITHUB_WEBHOOK_SECRET` in
-`VITE_*` variables: frontend variables are bundled into browser-visible code.
+Never put `OPENAI_API_KEY`, `GITHUB_TOKEN`, `GEMINI_API_KEY`, or
+`GITHUB_WEBHOOK_SECRET` in `VITE_*` variables: frontend variables are bundled
+into browser-visible code.
 
 ## GitHub webhook configuration
 
@@ -289,7 +295,7 @@ npm run build
 
 The frontend test command runs the existing Node API/status tests followed by
 rendered Dashboard tests with Vitest, jsdom, and React Testing Library. Dashboard
-tests mock API responses and do not call GitHub or Gemini.
+tests mock API responses and do not call GitHub or AI providers.
 
 The Express scaffold can be typechecked separately from `apps/api` with
 `npm ci && npm run typecheck`; it is not used by the main dashboard flow.
@@ -317,8 +323,10 @@ separate RQ worker, managed PostgreSQL, and a Redis-compatible Key Value
 service. It does not provision the frontend. To deploy:
 
 1. Create the Render services from the Blueprint.
-2. Add `GEMINI_API_KEY`, `GITHUB_TOKEN`, and `GITHUB_WEBHOOK_SECRET` as
-   private environment values for both API and worker.
+2. Add `OPENAI_API_KEY`, `GEMINI_API_KEY`, `GITHUB_TOKEN`, and
+   `GITHUB_WEBHOOK_SECRET` as private environment values for both API and
+   worker. Set `OPENAI_MODEL` to `gpt-4.1-mini` unless you need another
+   supported OpenAI model.
 3. Set `GITHUB_APP_CLIENT_ID`, `GITHUB_APP_CLIENT_SECRET`,
    `GITHUB_OAUTH_CALLBACK_URL`, and a stable generated
    `SESSION_ENCRYPTION_KEY` as private values on the API service. Set

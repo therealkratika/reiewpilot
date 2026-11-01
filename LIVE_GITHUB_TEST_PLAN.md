@@ -2,14 +2,14 @@
 
 This plan is for an operator to run against a disposable repository and test
 pull request. Do not use a production repository or production credentials.
-The audit that produced this plan made no GitHub or Gemini requests and
+The audit that produced this plan made no external provider requests and
 created no GitHub resources.
 
 ## Readiness summary
 
 The current implementation supports GitHub App user OAuth, authenticated
 repository operations, signed pull-request webhooks, Redis/RQ background
-reviews, Gemini analysis and fix proposals, persisted proposal publication
+reviews using OpenAI, Gemini fix proposals, persisted proposal publication
 status, explicit approval, read-only reconciliation, and explicit retries for
 definite failures.
 
@@ -33,16 +33,16 @@ eligible retry).
 - A disposable GitHub repository owned by a test account or organization.
 - A disposable test PR containing a small, clear JavaScript issue and a
   changed JavaScript file. A clear null/undefined guard issue improves the
-  chance Gemini returns a relevant finding, but generated findings and
+  chance OpenAI returns a relevant finding, but generated findings and
   proposals are not deterministic.
 - A GitHub App with user authorization enabled and access installed/granted
   for the disposable repository.
 - A narrowly scoped server-side GitHub token for webhook worker activity.
   Limit it to the disposable repository. The worker uses this credential to
   read PR data and publish comment-only PR reviews.
-- A Gemini API key approved for sending the test PR diff and target file to
-  Gemini. The reviewer sends the PR diff; fix generation also sends the
-  selected source file and finding context. Confirm that this is permitted
+- An OpenAI API key approved for sending the test PR diff to OpenAI. A Gemini
+  API key is also needed if testing fix proposals, which send the selected
+  source file and finding context to Gemini. Confirm that this is permitted
   under the repository's data-handling rules.
 - Local Docker Engine/Desktop, Docker Compose, Python 3.12, Node.js/npm, and
   the repository's installed dependencies for the local Compose test.
@@ -67,7 +67,8 @@ untracked before any commit.
 | `SESSION_ENCRYPTION_KEY` | Fernet encryption for OAuth access tokens stored in the database. Generate a fresh key for this local test and keep it stable while the test database is in use. |
 | `GITHUB_WEBHOOK_SECRET` | HMAC-SHA256 verification for webhook deliveries. Use the same high-entropy value in the repository webhook configuration and backend. |
 | `GITHUB_TOKEN` | Server-side token used by webhook worker GitHub operations. Restrict its repository scope and permissions to the disposable repository. Interactive dashboard operations use the signed-in user's token instead. |
-| `GEMINI_API_KEY` | Gemini API key for review and fix proposal generation. |
+| `OPENAI_API_KEY` | OpenAI API key for review analysis. |
+| `GEMINI_API_KEY` | Gemini API key for fix proposal generation. |
 
 `GITHUB_APP_CLIENT_ID` is required configuration but is an identifier, not a
 secret. `GOOGLE_API_KEY` is a code-supported compatibility fallback for
@@ -118,11 +119,11 @@ not configure the FastAPI application. The Compose web service sets
 fallback. Both are browser-visible build/runtime configuration: never put
 secrets in either variable.
 
-The template sets `GEMINI_MODEL=gemini-2.5-flash`, which overrides both
-reviewer and fixer defaults. If changing it, use a model available to the
-configured Gemini account and compatible with the structured response
-schemas. Without an override, review uses `gemini-2.5-flash` and fix
-generation uses `gemini-3.8-flash`.
+The template sets `OPENAI_MODEL=gpt-4.1-mini` for review analysis and
+`GEMINI_MODEL=gemini-2.5-flash` for fix proposals. The fixer defaults to
+`gemini-3.8-flash` if `GEMINI_MODEL` is unset. Use models available to the
+configured provider accounts and compatible with their structured response
+schemas.
 
 ### Local startup
 
@@ -142,7 +143,7 @@ generation uses `gemini-3.8-flash`.
 3. Open the dashboard at <http://localhost:5173>, API docs at
    <http://localhost:8000/docs>, and health endpoint at
    <http://localhost:8000/health>. `/health` is a liveness check only; it
-   does not verify database, Redis, GitHub, or Gemini readiness.
+   does not verify database, Redis, GitHub, or AI provider readiness.
 4. The API applies pending Alembic migrations at startup. Verify the API and
    worker use the same PostgreSQL and Redis services. Compose overrides
    `DATABASE_URL` and `REDIS_URL` inside those containers.
@@ -208,7 +209,7 @@ the job service could not persist/enqueue the event; GitHub can retry the
 delivery. Do not repeatedly redeliver an already completed head expecting a
 new job; create a new test head through normal test-repository work instead.
 
-### 3. Gemini review and fix proposal persistence
+### 3. OpenAI review and Gemini fix proposal persistence
 
 1. In the dashboard, enter the disposable repository owner/name and PR number.
 2. Select **Generate fix proposal**, enter the path of a file changed in the
@@ -223,7 +224,7 @@ new job; create a new test head through normal test-repository work instead.
    `GET /v1/github/fixes/{proposal_id}/status` returns the persisted initial
    status, normally `pending`.
 
-**Expected:** the pipeline fetches the PR snapshot, diff, and files; Gemini
+**Expected:** the pipeline fetches the PR snapshot, diff, and files; OpenAI
 returns structured findings; findings are checked against added lines. A
 proposal is generated only when there is an accepted finding for the selected
 changed file and the patch passes single-file structural scope validation.
@@ -232,11 +233,11 @@ reviews do not request fix proposals; use this Dashboard operation for the
 proposal test.
 
 **If it fails:** confirm the PR is open and the file is in its changed-files
-list, the test user has repository access, `GEMINI_API_KEY` is valid and
+list, the test user has repository access, `OPENAI_API_KEY` is valid and
 quota is available, and the configured model supports the structured schema.
-Gemini may return no applicable finding or no proposal; that is not proof of
-a persistence failure. Check API logs and the safe error shown by the
-dashboard.
+If testing fix proposals, also check `GEMINI_API_KEY`. Either model may return
+no applicable finding or no proposal; that is not proof of a persistence
+failure. Check API logs and the safe error shown by the dashboard.
 
 ### 4. Optional isolated JavaScript validation
 
@@ -380,7 +381,7 @@ operator. Do not create a second approval or attempt another publication.
 - **API response classes:** invalid webhook signature is 401; missing webhook
   secret or unavailable queue is 503; stale PR head/branch is 409; expired
   session is 401; CSRF/origin failure or insufficient repository permission
-  is 403; Gemini/GitHub provider problems may be 4xx/5xx. Preserve response
+  is 403; OpenAI, Gemini, and GitHub provider problems may be 4xx/5xx. Preserve response
   status and request time when reporting an issue, but redact all secrets,
   cookies, tokens, and private code.
 
@@ -409,10 +410,11 @@ operator. Do not create a second approval or attempt another publication.
   comments on webhook-triggered PRs.
 - Webhook worker reviews can create externally visible PR comments. Only use
   disposable repositories and clearly testable code.
-- Gemini receives private PR diffs and, when proposing a fix, target source
-  code. Obtain data-owner approval and review applicable Gemini data
-  retention/processing terms before testing proprietary source.
-- Gemini findings and proposals are model outputs and can be absent,
+- OpenAI receives private PR diffs; Gemini receives target source code and
+  finding context when proposing a fix. Obtain data-owner approval and review
+  applicable data-retention/processing terms before testing proprietary
+  source.
+- OpenAI findings and Gemini proposals are model outputs and can be absent,
   incorrect, or incomplete. Structural validation checks patch scope, not
   semantic correctness. Docker validation is optional and is not a guarantee
   of correctness.

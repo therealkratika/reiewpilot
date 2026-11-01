@@ -35,7 +35,12 @@ from .job_queue import (
     queued_job_status,
 )
 from .pipeline import run_github_review_pipeline
-from .reviewer import analyze_diff
+from .reviewer import (
+    OpenAIConfigurationError,
+    OpenAIQuotaError,
+    OpenAIRequestError,
+    analyze_diff,
+)
 from .schemas import (
     FixInput,
     GitHubFixPublishInput,
@@ -306,13 +311,33 @@ def get_webhook_job(
             "stopped": "failed",
             "canceled": "failed",
         }
-        if queue_status in status_map:
+        if queue_status in status_map and not (
+            queue_status == "finished" and job["status"] == "failed"
+        ):
             job["status"] = status_map[queue_status]
     return job
 
 
 # Provider error handling
 def provider_error(exc: Exception, component: str):
+    if isinstance(exc, OpenAIConfigurationError):
+        return HTTPException(
+            status_code=503,
+            detail=str(exc),
+        )
+    if isinstance(exc, OpenAIQuotaError):
+        return HTTPException(
+            status_code=503,
+            detail=str(exc),
+        )
+    if isinstance(exc, OpenAIRequestError):
+        status = exc.status_code if exc.status_code in (400, 401, 403, 404, 429) else 502
+        logger.error("%s failed with OpenAI status %s.", component, exc.status_code or "network")
+        return HTTPException(
+            status_code=status,
+            detail=f"{component} error ({exc.status_code or 'network'}): OpenAI API request failed.",
+        )
+
     if isinstance(exc, RuntimeError) and (
         "API_KEY is not configured" in str(exc)
         or "GITHUB_TOKEN is not configured" in str(exc)
@@ -375,8 +400,8 @@ def analyze_review(
             "pull_request_number": payload.pull_request_number,
             "head_sha": payload.head_sha,
             "model": os.getenv(
-                "GEMINI_MODEL",
-                "gemini-2.5-flash",
+                "OPENAI_MODEL",
+                "gpt-4.1-mini",
             ),
             "summary": analysis.summary,
             "findings": [

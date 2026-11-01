@@ -8,15 +8,15 @@ documentation.
 ## Architecture and highest-priority risks
 
 The primary flow is a React/Vite dashboard calling a FastAPI service. FastAPI
-uses Gemini for review and fix proposals, and GitHub REST/GraphQL APIs for
-pull-request reads and explicitly requested publication. Signed GitHub
-webhooks are queued in Redis-backed RQ; a separate worker processes reviews
-with token-fenced Redis leases. SQLAlchemy/Alembic persists repository and PR
-metadata, job status, review history, findings, fix proposals, and publication
-status. Docker Compose provides local PostgreSQL, Redis, API, worker, and web
-services. Render configures the API and worker with managed database and
-Redis-compatible services. `apps/api` remains a separate Express scaffold,
-not part of the primary flow.
+uses OpenAI for review analysis and Gemini for fix proposals, with GitHub
+REST/GraphQL APIs for pull-request reads and explicitly requested publication.
+Signed GitHub webhooks are queued in Redis-backed RQ; a separate worker
+processes reviews with token-fenced Redis leases. SQLAlchemy/Alembic persists
+repository and PR metadata, job status, review history, findings, fix
+proposals, and publication status. Docker Compose provides local PostgreSQL,
+Redis, API, worker, and web services. Render configures the API and worker
+with a managed database and Redis-compatible services. `apps/api` remains a
+separate Express scaffold, not part of the primary flow.
 
 **Publication reliability:** GitHub fix publication now requires an
 authenticated user, repository write permission, a persisted approval bound
@@ -30,7 +30,7 @@ outcomes are never retried automatically or unlocked by a new approval.
 
 | Feature | Current implementation | Status: Complete / Partial / Missing / Needs verification | Problems | Recommended changes | Relevant file paths |
 |---|---|---|---|---|---|
-| Pull-request retrieval and analysis | FastAPI fetches PR metadata, diff, and paginated changed files; Gemini returns structured findings which are validated against added lines. | Partial | No caller auth or model-cost limits. Finding-range checks do not prove every line in a multiline comment range is valid. | Add authorization, quotas, and tests for edge-case diffs and full comment-range rules. | `apps/agents/app/pipeline.py`, `reviewer.py`, `diff_parser.py`, `github_client.py`, `main.py` |
+| Pull-request retrieval and analysis | FastAPI fetches PR metadata, diff, and paginated changed files; OpenAI returns structured findings which are validated against added lines. | Partial | No caller auth or model-cost limits. Finding-range checks do not prove every line in a multiline comment range is valid. | Add authorization, quotas, and tests for edge-case diffs and full comment-range rules. | `apps/agents/app/pipeline.py`, `reviewer.py`, `diff_parser.py`, `github_client.py`, `main.py` |
 | Fix proposal and patch scope | Gemini proposes a complete file with assumptions/tests; workflow generates a unified diff and checks that only the requested file is targeted. | Partial | Structural scope validation is not semantic validation; proposed fixes are not guaranteed safe or correct. | Preserve explicit review, tests, and approval; show original and updated content together and report validation limits. | `apps/agents/app/fixer.py`, `workflow.py`, `schemas.py`, `apps/web/src/pages/Dashboard.jsx` |
 | GitHub review publication | Explicit route validates current SHA and added-line comment locations, scans paginated reviews for an idempotency marker, and supports dry-run. | Partial | Route accepts caller-provided review content without auth. Marker lookup is not atomic across concurrent publishers. | Authenticate/authorize publishers, bind content to persisted review results, and make publication idempotency concurrency-safe. | `apps/agents/app/github_service.py`, `github_client.py`, `main.py` |
 | GitHub fix publication | Authenticated routes bind approval to the exact proposal, enforce repository write permission and current PR head/branch, persist outcomes, and use GraphQL `expectedHeadOid`. A manual retry endpoint accepts only definite failures; reconciliation is read-only. | Partial | A timeout or unclassified GraphQL mutation error remains `outcome_unknown` pending reconciliation/manual investigation. A “not found” reconciliation result does not authorize retry. | Keep unknown outcomes blocked; retain the stable proposal marker and atomic state transition; monitor and test PostgreSQL migrations in deployment. | `apps/agents/app/github_service.py`, `github_client.py`, `database.py`, `models.py`, `main.py`, `apps/agents/migrations/`, `apps/agents/tests/` |

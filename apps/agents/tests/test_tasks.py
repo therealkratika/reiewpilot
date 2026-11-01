@@ -4,6 +4,7 @@ from types import SimpleNamespace
 import pytest
 
 from app import tasks
+from app.reviewer import OpenAIConfigurationError, OpenAIQuotaError, OpenAIRequestError
 
 
 EVENT = {
@@ -118,4 +119,57 @@ def test_failed_worker_releases_lease_for_rq_retry(monkeypatch):
     assert result == {"status": "no_findings"}
     assert attempts == 2
     assert database.updates[-1][1] == "completed"
+    assert FakeLeaseStore.current_token is None
+
+
+def test_quota_exhaustion_marks_job_failed_without_rq_retry(monkeypatch):
+    database = _configure_worker(monkeypatch)
+    monkeypatch.setattr(
+        tasks,
+        "initiate_review",
+        lambda event, before_publish: (_ for _ in ()).throw(
+            OpenAIQuotaError()
+        ),
+    )
+
+    result = tasks.process_webhook_review_job("job-quota", EVENT)
+
+    assert result == {"status": "failed"}
+    assert database.updates[-1] == (
+        "job-quota",
+        "failed",
+        {"error": "OpenAI account quota is exhausted."},
+    )
+    assert FakeLeaseStore.current_token is None
+
+
+def test_permanent_openai_error_marks_job_failed_without_rq_retry(monkeypatch):
+    database = _configure_worker(monkeypatch)
+    monkeypatch.setattr(
+        tasks,
+        "initiate_review",
+        lambda event, before_publish: (_ for _ in ()).throw(
+            OpenAIRequestError(401, retryable=False)
+        ),
+    )
+
+    result = tasks.process_webhook_review_job("job-auth", EVENT)
+
+    assert result == {"status": "failed"}
+    assert database.updates[-1][1] == "failed"
+    assert FakeLeaseStore.current_token is None
+
+
+def test_missing_openai_configuration_marks_job_failed_without_rq_retry(monkeypatch):
+    database = _configure_worker(monkeypatch)
+    monkeypatch.setattr(
+        tasks,
+        "initiate_review",
+        lambda event, before_publish: (_ for _ in ()).throw(OpenAIConfigurationError()),
+    )
+
+    result = tasks.process_webhook_review_job("job-config", EVENT)
+
+    assert result == {"status": "failed"}
+    assert database.updates[-1][1] == "failed"
     assert FakeLeaseStore.current_token is None
